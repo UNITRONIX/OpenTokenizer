@@ -40,6 +40,7 @@ func openApp(cmd *cobra.Command) (*app.App, error) {
 
 func newKeysCreateCmd() *cobra.Command {
 	var name, scopesRaw string
+	var accountID int64
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create a new API key (the key is shown only once)",
@@ -58,17 +59,22 @@ func newKeysCreateCmd() *cobra.Command {
 			}
 			defer a.Close()
 
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if accountID > 0 {
+				if _, err := a.Store.GetAccount(ctx, accountID); err != nil {
+					return err
+				}
+			}
 			plain, prefix, hash, err := auth.GenerateKey()
 			if err != nil {
 				return err
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			k, err := a.Store.CreateKey(ctx, name, prefix, hash, scopes)
+			k, err := a.Store.CreateKey(ctx, name, prefix, hash, scopes, accountID)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("API key created: id=%d name=%q scopes=%s\n", k.ID, k.Name, auth.JoinScopes(k.Scopes))
+			fmt.Printf("API key created: id=%d name=%q scopes=%s account=%d\n", k.ID, k.Name, auth.JoinScopes(k.Scopes), k.AccountID)
 			fmt.Printf("Key: %s\n", plain)
 			fmt.Println("Store it now — it will not be shown again.")
 			return nil
@@ -77,6 +83,7 @@ func newKeysCreateCmd() *cobra.Command {
 	cmd.Flags().StringVar(&name, "name", "", "human readable key name, e.g. discord-bot")
 	cmd.Flags().StringVar(&scopesRaw, "scopes", auth.JoinScopes([]string{auth.ScopeChat, auth.ScopeModelsRead}),
 		"comma-separated scopes: chat, models:read, admin")
+	cmd.Flags().Int64Var(&accountID, "account", 0, "bind the key to this account id (billed account usage)")
 	return cmd
 }
 
@@ -98,14 +105,18 @@ func newKeysListCmd() *cobra.Command {
 				return err
 			}
 			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tNAME\tPREFIX\tSCOPES\tCREATED\tSTATUS")
+			fmt.Fprintln(tw, "ID\tNAME\tPREFIX\tSCOPES\tACCOUNT\tCREATED\tSTATUS")
 			for _, k := range keys {
 				status := "active"
 				if k.RevokedAt != nil {
 					status = "revoked"
 				}
-				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
-					k.ID, k.Name, k.Prefix, auth.JoinScopes(k.Scopes),
+				account := "-"
+				if k.AccountID > 0 {
+					account = strconv.FormatInt(k.AccountID, 10)
+				}
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					k.ID, k.Name, k.Prefix, auth.JoinScopes(k.Scopes), account,
 					k.CreatedAt.Local().Format(time.RFC3339), status)
 			}
 			return tw.Flush()

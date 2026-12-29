@@ -161,7 +161,7 @@ func newToolTestEnv(t *testing.T, customize func(*config.Config), scripts ...str
 			RequestTimeout: config.Duration{Duration: 30 * time.Second},
 		},
 		Auth:              config.AuthConfig{Mode: "keys"},
-		Storage:           config.StorageConfig{Path: filepath.Join(t.TempDir(), "test.db")},
+		Storage:           config.StorageConfig{Driver: "sqlite", Path: filepath.Join(t.TempDir(), "test.db")},
 		MaxToolIterations: config.DefaultMaxToolIterations,
 		Providers: []config.ProviderConfig{
 			{Name: "local-ollama", Type: "ollama", URL: up.server.URL},
@@ -195,7 +195,7 @@ func newToolTestEnv(t *testing.T, customize func(*config.Config), scripts ...str
 		t.Fatal(err)
 	}
 	if _, err := a.Store.CreateKey(context.Background(), "test-key", prefix, hash,
-		[]string{auth.ScopeChat, auth.ScopeModelsRead}); err != nil {
+		[]string{auth.ScopeChat, auth.ScopeModelsRead}, 0); err != nil {
 		t.Fatal(err)
 	}
 	return &toolTestEnv{api: apiSrv, upstream: up, app: a, cfg: cfg, token: plain}

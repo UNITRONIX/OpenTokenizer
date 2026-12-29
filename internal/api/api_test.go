@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/UNITRONIX/OpenTokenizer/internal/app"
 	"github.com/UNITRONIX/OpenTokenizer/internal/auth"
 	"github.com/UNITRONIX/OpenTokenizer/internal/catalog"
@@ -96,7 +98,7 @@ func (e *testEnv) createKey(t *testing.T, scopes ...string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.app.Store.CreateKey(context.Background(), "test-"+strings.Join(scopes, "-"), prefix, hash, scopes); err != nil {
+	if _, err := e.app.Store.CreateKey(context.Background(), "test-"+strings.Join(scopes, "-"), prefix, hash, scopes, 0); err != nil {
 		t.Fatal(err)
 	}
 	return plain
@@ -116,7 +118,7 @@ func newTestEnvWithConfig(t *testing.T, authMode string, customize func(*config.
 			RequestTimeout: config.Duration{Duration: 30 * time.Second},
 		},
 		Auth:    config.AuthConfig{Mode: authMode},
-		Storage: config.StorageConfig{Path: filepath.Join(t.TempDir(), "test.db")},
+		Storage: config.StorageConfig{Driver: "sqlite", Path: filepath.Join(t.TempDir(), "test.db")},
 		Providers: []config.ProviderConfig{
 			{Name: "local-ollama", Type: "ollama", URL: upstream.server.URL},
 		},
@@ -161,7 +163,7 @@ func newTestEnvWithConfig(t *testing.T, authMode string, customize func(*config.
 			t.Fatal(err)
 		}
 		if _, err := a.Store.CreateKey(context.Background(), "test-key", prefix, hash,
-			[]string{auth.ScopeChat, auth.ScopeModelsRead}); err != nil {
+			[]string{auth.ScopeChat, auth.ScopeModelsRead}, 0); err != nil {
 			t.Fatal(err)
 		}
 		env.token = plain
@@ -239,7 +241,7 @@ func TestAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := env.app.Store.CreateKey(context.Background(), "chat-only", prefix, hash, []string{auth.ScopeChat}); err != nil {
+	if _, err := env.app.Store.CreateKey(context.Background(), "chat-only", prefix, hash, []string{auth.ScopeChat}, 0); err != nil {
 		t.Fatal(err)
 	}
 	resp, data = env.do(t, http.MethodGet, "/v1/models", plain, nil)

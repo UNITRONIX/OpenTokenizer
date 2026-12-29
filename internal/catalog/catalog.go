@@ -186,6 +186,12 @@ type ThinkingInfo struct {
 	Modes   []string `json:"modes"`
 }
 
+type PricingInfo struct {
+	Prompt     string `json:"prompt"`
+	Completion string `json:"completion"`
+	Thinking   string `json:"thinking"`
+}
+
 type Info struct {
 	ID              string          `json:"id"`
 	Object          string          `json:"object"`
@@ -198,6 +204,7 @@ type Info struct {
 	Thinking        *ThinkingInfo   `json:"thinking,omitempty"`
 	HasSystemPrompt bool            `json:"has_system_prompt"`
 	MCPServers      []MCPServerInfo `json:"mcp_servers,omitempty"`
+	Pricing         *PricingInfo    `json:"pricing,omitempty"`
 	Status          string          `json:"status"`
 }
 

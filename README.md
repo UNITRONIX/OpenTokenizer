@@ -16,8 +16,9 @@ connect to a single endpoint instead of learning every inference engine
 separately.
 
 The project is at the MVP stage: a working API core with API keys, token usage
-accounting, custom models, system prompts and MCP tool servers. Accounts,
-credits and payments are the next milestones.
+accounting, custom models, system prompts, MCP tool servers, and user
+accounts with credits, plans and billing. Payment plugins are the next
+milestone.
 
 ## Table of contents
 
@@ -48,7 +49,12 @@ of them, plus things plain OpenAI endpoints cannot express:
 - inject **global and per-model system prompts** with template variables;
 - let models call external tools through **Model Context Protocol (MCP)**
   servers while OpenTokenizer runs the tool-calling loop;
-- protect the API with scoped **API keys** and audit **token usage** in SQLite.
+- protect the API with scoped **API keys** and audit **token usage** in
+  PostgreSQL;
+- run **user accounts** with login sessions, prepaid **credits**, pay-per-token
+  metering and database-backed **subscription plans**, with operator-defined
+  unit names ("Credits", "Kredyty AI", "Tokens", …) and per-group/account
+  billing overrides.
 
 It is a good fit for home labs, self-hosted AI servers, game mods, chat bots and
 internal tooling that need a stable, vendor-neutral interface to local models.
@@ -71,10 +77,17 @@ internal tooling that need a stable, vendor-neutral interface to local models.
   skippable per request.
 - **MCP tool servers**: attach Model Context Protocol servers (global or per
   model, stdio or HTTP) so models can use external tools; OpenTokenizer runs
-  the tool-calling loop, streams tool events, and audits calls in SQLite.
+  the tool-calling loop, streams tool events, and audits calls in the database.
 - **API keys** with scopes (`chat`, `models:read`, `admin`).
-- **Usage accounting**: every request is recorded in SQLite (tokens, latency,
-  status) — the foundation for future billing.
+- **Usage accounting**: every request is recorded in the database (tokens,
+  latency, status, cost).
+- **Accounts, credits and billing**: e-mail/password accounts with login
+  sessions and self-registration toggle; account-bound API keys; billing
+  methods `free`, `credits` (prepaid balance, top-ups, ledger) and
+  `pay_per_token`; account groups and per-account/group price overrides;
+  database-stored subscription plans (token quota or credit allowance,
+  monthly/yearly, block or fallback overage); HTTP `402` responses when quota
+  or credits run out; custom display unit names.
 - **Single binary** for Windows, Linux and macOS, Docker image included.
 
 ## Architecture
@@ -97,7 +110,7 @@ internal tooling that need a stable, vendor-neutral interface to local models.
             (native)   (llama.cpp, etc.)  plugins   (web search, etc.)
                                │
                                ▼
-                     SQLite (keys, usage, custom models, tool audit)
+                     PostgreSQL (accounts, keys, usage, billing, custom models)
 ```
 
 All components are reached through one binary (`openetokenizer`), driven by one
@@ -107,10 +120,23 @@ YAML config file (or environment overrides). See
 ## Requirements
 
 - Go 1.26+ (native build) or Docker with Docker Compose (container build).
+- PostgreSQL 14+ for the database (included automatically in
+  `docker-compose.yml`; SQLite is used only by the test suite).
 - A running AI engine, for example [Ollama](https://ollama.com/) on
   `http://127.0.0.1:11434`.
 
 ## Quick start (native)
+
+Start PostgreSQL first (or point `storage.dsn` in `config.yaml` at an existing
+database):
+
+```bash
+docker run -d --name ot-postgres -p 5432:5432 \
+  -e POSTGRES_USER=openetokenizer -e POSTGRES_PASSWORD=openetokenizer \
+  -e POSTGRES_DB=openetokenizer postgres:17-alpine
+```
+
+Then build, configure and run OpenTokenizer:
 
 ```bash
 go build -o bin/openetokenizer ./cmd/openetokenizer
@@ -140,8 +166,9 @@ curl http://127.0.0.1:8080/v1/tokenizer/catalog -H "Authorization: Bearer otk_..
 ```
 
 `docker-compose.yml` mounts `configs/docker.yaml` read-only at
-`/etc/openetokenizer/config.yaml` and stores the database on the
-`openetokenizer-data` volume. Ollama on the host is reachable as
+`/etc/openetokenizer/config.yaml` and runs a PostgreSQL 17 service whose data
+lives on the `openetokenizer-pgdata` volume (the app waits for the database
+health check). Ollama on the host is reachable as
 `http://host.docker.internal:11434` (already configured in `configs/docker.yaml`).
 
 If port 8080 is already taken on your machine, pick another host port without
@@ -161,11 +188,20 @@ openetokenizer models detect [--config config.yaml]
 openetokenizer models create --based-on gpt-oss --id cactus-xt --display-name "Cactus XT"
 openetokenizer models update <id> [--temperature 0.6]
 openetokenizer models delete <id>
-openetokenizer keys create --name discord-bot [--scopes chat,models:read]
+openetokenizer keys create --name discord-bot [--scopes chat,models:read] [--account <id>]
 openetokenizer keys list
 openetokenizer keys revoke <id>
 openetokenizer usage summary [--since 24h]
 openetokenizer mcp list [--json]
+openetokenizer accounts create --email user@example.com --password '...' [--group 1]
+openetokenizer accounts list | show <id> | update <id> | disable <id> | enable <id>
+openetokenizer accounts topup <id> <amount> | adjust <id> <signed-amount> | ledger <id>
+openetokenizer groups create --name partners [--method pay_per_token --prompt-price 0.10]
+openetokenizer groups list | update <id> | delete <id>
+openetokenizer plans create --slug starter --name "Starter" --period monthly --basis tokens --token-quota 1000000
+openetokenizer plans list | update <id> | archive <id> | delete <id>
+openetokenizer subscriptions assign <account-id> <plan-slug> [--auto-renew]
+openetokenizer subscriptions list | show <account-id> | cancel <id>
 ```
 
 `--config` defaults to `config.yaml` and can be set with the `OT_CONFIG`
@@ -182,6 +218,12 @@ environment variable.
 | `POST` | `/v1/tokenizer/models` | `admin` | Create a custom model |
 | `PATCH` | `/v1/tokenizer/models/{id}` | `admin` | Update a custom model |
 | `DELETE` | `/v1/tokenizer/models/{id}` | `admin` | Delete a custom model |
+| `GET` | `/v1/tokenizer/billing/methods` | none | Public billing methods and unit names |
+| `GET` | `/v1/tokenizer/plans` | none | Public active subscription plans |
+| `POST` | `/v1/tokenizer/auth/register` | none | Self-register an account (if enabled) |
+| `POST` | `/v1/tokenizer/auth/login` | none | Log in and receive a session token |
+| `GET` | `/v1/tokenizer/account/*` | session | Account profile, billing, ledger, API keys |
+| `GET/POST/PATCH/DELETE` | `/v1/tokenizer/accounts...`, `/v1/tokenizer/account-groups...`, `/v1/tokenizer/plans...`, `/v1/tokenizer/subscriptions...` | `admin` | Manage accounts, groups, credits, plans and subscriptions |
 | `GET` | `/healthz` | none | Liveness |
 | `GET` | `/readyz` | none | Database and provider readiness |
 
@@ -190,9 +232,10 @@ See [docs/API.md](docs/API.md) for request/response examples and
 
 ## Configuration
 
-A single YAML file defines the server, storage, providers, published models,
-system prompts and MCP servers. Environment variables such as `OT_CONFIG`,
-`OT_SERVER_LISTEN`, `OT_AUTH_MODE` and `OT_STORAGE_PATH` override selected
+A single YAML file defines the server, database, providers, published models,
+system prompts, MCP servers, accounts and billing defaults. Environment
+variables such as `OT_CONFIG`, `OT_SERVER_LISTEN`, `OT_AUTH_MODE`,
+`OT_STORAGE_DRIVER`, `OT_STORAGE_DSN` and `OT_STORAGE_PATH` override selected
 settings. Full reference: [docs/CONFIG.md](docs/CONFIG.md).
 
 Example model with a derived custom model:
@@ -251,7 +294,7 @@ OpenTokenizer offers the server tools as `mcp__<server>__<tool>` to models that
 declare the `tools` capability, executes tool calls, and returns the final
 answer. Streaming clients can request tool events with
 `"stream_options": {"include_tool_events": true}`. Tool calls are audited in the
-`tool_calls` SQLite table. See [docs/CONFIG.md](docs/CONFIG.md) and
+`tool_calls` database table. See [docs/CONFIG.md](docs/CONFIG.md) and
 [docs/API.md](docs/API.md).
 
 ## Documentation
@@ -272,8 +315,13 @@ The detailed plan lives in [docs/ROADMAP.md](docs/ROADMAP.md):
    per-model prompts with template variables, skippable per request.
 3. ~~MCP tool servers~~ — done. Global or per-model MCP servers (stdio and
    HTTP), tool-calling loop, streaming tool events and call audit.
-4. User accounts, AI credits and per-token billing.
-5. Payment plugins: Stripe and P24 (Przelewy24) first, then PayU, PayPal and others.
+4. ~~Accounts, credits and billing core~~ — done. Accounts and sessions,
+   account groups, free/credits/pay-per-token methods with overrides, exact
+   per-token prices, a credit ledger, and database-stored subscription plans
+   with token or credit allowances and block/fallback overage.
+5. **Next:** billing follow-ups (invoices, quota reservations) and payment
+   plugins: Stripe and P24 (Przelewy24) first, then PayU, PayPal and
+   others; top-ups and subscription checkout with webhooks.
 6. Web admin panel, optional central hub (hybrid mode), ready-made integrations
    (Discord bot, game mods, SDKs).
 

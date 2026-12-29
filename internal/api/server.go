@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/UNITRONIX/OpenTokenizer/internal/auth"
+	"github.com/UNITRONIX/OpenTokenizer/internal/billing"
 	"github.com/UNITRONIX/OpenTokenizer/internal/catalog"
 	"github.com/UNITRONIX/OpenTokenizer/internal/config"
 	"github.com/UNITRONIX/OpenTokenizer/internal/mcp"
@@ -31,6 +33,7 @@ type Server struct {
 	providers map[string]provider.Provider
 	mcp       *mcp.Manager
 	store     *store.Store
+	billing   *billing.Engine
 	logger    *slog.Logger
 	mux       *http.ServeMux
 	startedAt time.Time
@@ -46,6 +49,8 @@ type healthEntry struct {
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, key *store.APIKey)
 
+type sessionHandler func(w http.ResponseWriter, r *http.Request, sess *store.Session, acct *store.Account)
+
 func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider.Provider, mcpMgr *mcp.Manager, st *store.Store, logger *slog.Logger) *Server {
 	s := &Server{
 		cfg:         cfg,
@@ -53,6 +58,7 @@ func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider
 		providers:   providers,
 		mcp:         mcpMgr,
 		store:       st,
+		billing:     billing.New(cfg, st, logger),
 		logger:      logger,
 		mux:         http.NewServeMux(),
 		startedAt:   time.Now(),
@@ -66,6 +72,42 @@ func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider
 	s.mux.HandleFunc("POST /v1/tokenizer/models", s.requireScope(auth.ScopeAdmin, s.handleCreateModel))
 	s.mux.HandleFunc("PATCH /v1/tokenizer/models/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdateModel))
 	s.mux.HandleFunc("DELETE /v1/tokenizer/models/{id}", s.requireScope(auth.ScopeAdmin, s.handleDeleteModel))
+	// Public billing/auth endpoints.
+	s.mux.HandleFunc("GET /v1/tokenizer/billing/methods", s.handleBillingMethods)
+	s.mux.HandleFunc("GET /v1/tokenizer/plans", s.handleListPlans)
+	s.mux.HandleFunc("POST /v1/tokenizer/auth/register", s.handleRegister)
+	s.mux.HandleFunc("POST /v1/tokenizer/auth/login", s.handleLogin)
+	// Account endpoints (login sessions).
+	s.mux.HandleFunc("POST /v1/tokenizer/auth/logout", s.requireSession(s.handleLogout))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/me", s.requireSession(s.handleAccountMe))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/billing", s.requireSession(s.handleAccountBilling))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/ledger", s.requireSession(s.handleAccountLedger))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/keys", s.requireSession(s.handleAccountKeys))
+	s.mux.HandleFunc("POST /v1/tokenizer/account/keys", s.requireSession(s.handleAccountCreateKey))
+	s.mux.HandleFunc("DELETE /v1/tokenizer/account/keys/{id}", s.requireSession(s.handleAccountDeleteKey))
+	// Admin endpoints (API keys with the admin scope).
+	s.mux.HandleFunc("GET /v1/tokenizer/account-groups", s.requireScope(auth.ScopeAdmin, s.handleListGroups))
+	s.mux.HandleFunc("POST /v1/tokenizer/account-groups", s.requireScope(auth.ScopeAdmin, s.handleCreateGroup))
+	s.mux.HandleFunc("GET /v1/tokenizer/account-groups/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetGroup))
+	s.mux.HandleFunc("PATCH /v1/tokenizer/account-groups/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdateGroup))
+	s.mux.HandleFunc("DELETE /v1/tokenizer/account-groups/{id}", s.requireScope(auth.ScopeAdmin, s.handleDeleteGroup))
+	s.mux.HandleFunc("GET /v1/tokenizer/accounts", s.requireScope(auth.ScopeAdmin, s.handleListAccounts))
+	s.mux.HandleFunc("POST /v1/tokenizer/accounts", s.requireScope(auth.ScopeAdmin, s.handleCreateAccount))
+	s.mux.HandleFunc("GET /v1/tokenizer/accounts/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetAccount))
+	s.mux.HandleFunc("PATCH /v1/tokenizer/accounts/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdateAccount))
+	s.mux.HandleFunc("POST /v1/tokenizer/accounts/{id}/credits", s.requireScope(auth.ScopeAdmin, s.handleAdjustCredits))
+	s.mux.HandleFunc("GET /v1/tokenizer/accounts/{id}/ledger", s.requireScope(auth.ScopeAdmin, s.handleAdminLedger))
+	s.mux.HandleFunc("GET /v1/tokenizer/accounts/{id}/keys", s.requireScope(auth.ScopeAdmin, s.handleAdminAccountKeys))
+	s.mux.HandleFunc("POST /v1/tokenizer/accounts/{id}/keys", s.requireScope(auth.ScopeAdmin, s.handleAdminCreateAccountKey))
+	s.mux.HandleFunc("POST /v1/tokenizer/plans", s.requireScope(auth.ScopeAdmin, s.handleCreatePlan))
+	s.mux.HandleFunc("GET /v1/tokenizer/plans/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetPlan))
+	s.mux.HandleFunc("PATCH /v1/tokenizer/plans/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdatePlan))
+	s.mux.HandleFunc("DELETE /v1/tokenizer/plans/{id}", s.requireScope(auth.ScopeAdmin, s.handleDeletePlan))
+	s.mux.HandleFunc("GET /v1/tokenizer/subscriptions", s.requireScope(auth.ScopeAdmin, s.handleListSubscriptions))
+	s.mux.HandleFunc("POST /v1/tokenizer/subscriptions", s.requireScope(auth.ScopeAdmin, s.handleCreateSubscription))
+	s.mux.HandleFunc("GET /v1/tokenizer/subscriptions/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetSubscription))
+	s.mux.HandleFunc("PATCH /v1/tokenizer/subscriptions/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdateSubscription))
+	s.mux.HandleFunc("DELETE /v1/tokenizer/subscriptions/{id}", s.requireScope(auth.ScopeAdmin, s.handleCancelSubscription))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.requireScope(auth.ScopeChat, s.handleChatCompletions))
 	s.mux.HandleFunc("/", s.handleNotFound)
 	return s
@@ -130,6 +172,7 @@ func (s *Server) requireScope(scope string, next authedHandler) http.HandlerFunc
 		}
 		token := bearerToken(r.Header.Get("Authorization"))
 		if token == "" {
+			discardBody(r)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeAPIError(w, http.StatusUnauthorized, "invalid_request_error", "missing_api_key",
 				"missing API key: send Authorization: Bearer <key>")
@@ -138,23 +181,42 @@ func (s *Server) requireScope(scope string, next authedHandler) http.HandlerFunc
 		key, err := s.store.LookupKey(r.Context(), auth.Hash(token))
 		if err != nil {
 			s.logger.Error("lookup api key failed", "err", err)
+			discardBody(r)
 			writeAPIError(w, http.StatusInternalServerError, "server_error", "internal_error",
 				"could not verify the API key")
 			return
 		}
 		if key == nil {
+			discardBody(r)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeAPIError(w, http.StatusUnauthorized, "invalid_request_error", "invalid_api_key",
 				"invalid or revoked API key")
 			return
 		}
+		if key.AccountID != 0 && key.AccountStatus != "active" {
+			discardBody(r)
+			writeAPIError(w, http.StatusForbidden, "permission_error", "account_disabled",
+				"the account for this API key is disabled")
+			return
+		}
 		if !auth.HasScope(key.Scopes, scope) {
+			discardBody(r)
 			writeAPIError(w, http.StatusForbidden, "permission_error", "insufficient_scope",
 				fmt.Sprintf("this API key is missing the %q scope", scope))
 			return
 		}
 		next(w, r, key)
 	}
+}
+
+// discardBody drains a small request body before an early error response so
+// the server can close the connection cleanly instead of resetting it while
+// request bytes are still unread.
+func discardBody(r *http.Request) {
+	if r.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 256<<10))
 }
 
 func bearerToken(header string) string {
@@ -314,6 +376,15 @@ func (s *Server) mcpSnapshot(ctx context.Context) *mcpSnapshot {
 
 func (s *Server) catalogInfo(m config.ModelConfig, snap *mcpSnapshot) catalog.Info {
 	info := catalog.InfoFor(m, s.providerStatus(m.Provider), s.cfg.SystemPrompt)
+	if s.billing != nil {
+		if tariff, err := s.billing.ResolveTariff(m, nil, nil); err == nil && !tariff.IsZero() {
+			info.Pricing = &catalog.PricingInfo{
+				Prompt:     tariff.Prompt.String(),
+				Completion: tariff.Completion.String(),
+				Thinking:   tariff.Thinking.String(),
+			}
+		}
+	}
 	if snap == nil || s.mcp == nil {
 		return info
 	}
@@ -352,10 +423,19 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request, _ *store.
 		data = append(data, s.catalogInfo(m, snap))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"object": "list",
-		"source": "local",
-		"data":   data,
+		"object":  "list",
+		"source":  "local",
+		"billing": s.billingCatalogInfo(),
+		"data":    data,
 	})
+}
+
+func (s *Server) billingCatalogInfo() map[string]any {
+	return map[string]any{
+		"unit":           s.billing.Unit(),
+		"default_method": s.billing.DefaultMethod(),
+		"methods":        s.billing.Methods(false),
+	}
 }
 
 func (s *Server) handleCatalogModel(w http.ResponseWriter, r *http.Request, _ *store.APIKey) {

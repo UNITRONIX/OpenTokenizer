@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -24,6 +25,7 @@ server:
 auth:
   mode: keys
 storage:
+  driver: sqlite
   path: test.db
 providers:
   - name: local-ollama
@@ -69,6 +71,8 @@ func TestLoadValid(t *testing.T) {
 
 func TestLoadDefaults(t *testing.T) {
 	cfg, err := Load(writeTempConfig(t, `
+storage:
+  dsn: postgres://localhost/openetokenizer
 providers:
   - name: p
     type: ollama
@@ -87,8 +91,8 @@ models:
 	if cfg.Auth.Mode != "keys" {
 		t.Errorf("default auth mode = %q", cfg.Auth.Mode)
 	}
-	if cfg.Storage.Path != DefaultStoragePath {
-		t.Errorf("default storage path = %q", cfg.Storage.Path)
+	if cfg.Storage.Driver != DefaultStorageDriver || cfg.Storage.MaxOpenConns != DefaultMaxOpenConns {
+		t.Errorf("default storage = %+v", cfg.Storage)
 	}
 	m := cfg.Models[0]
 	if m.UpstreamModel != "my-model" {
@@ -105,14 +109,38 @@ models:
 func TestLoadEnvOverrides(t *testing.T) {
 	t.Setenv("OT_SERVER_LISTEN", "0.0.0.0:7777")
 	t.Setenv("OT_AUTH_MODE", "open")
+	t.Setenv("OT_STORAGE_DRIVER", "postgres")
+	t.Setenv("OT_STORAGE_DSN", "postgres://db.example/openetokenizer")
 	t.Setenv("OT_STORAGE_PATH", "/tmp/custom.db")
 
 	cfg, err := Load(writeTempConfig(t, validConfig))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if cfg.Server.Listen != "0.0.0.0:7777" || cfg.Auth.Mode != "open" || cfg.Storage.Path != "/tmp/custom.db" {
+	if cfg.Server.Listen != "0.0.0.0:7777" || cfg.Auth.Mode != "open" ||
+		cfg.Storage.Driver != "postgres" || cfg.Storage.DSN != "postgres://db.example/openetokenizer" ||
+		cfg.Storage.Path != "/tmp/custom.db" {
 		t.Errorf("env overrides not applied: %+v", cfg)
+	}
+}
+
+func TestLoadInvalidStorage(t *testing.T) {
+	cases := []struct {
+		name    string
+		storage string
+		wantErr string
+	}{
+		{"postgres without dsn", "driver: postgres", "storage.dsn: is required for the postgres driver"},
+		{"sqlite without path", "driver: sqlite", "storage.path: is required for the sqlite driver"},
+		{"unknown driver", "driver: mysql\n  dsn: x", `storage.driver: must be "postgres" or "sqlite"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTempConfig(t, "storage:\n  "+tc.storage+"\n"))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -190,6 +218,7 @@ func TestLoadDerivedModel(t *testing.T) {
 
 func TestLoadSystemPrompts(t *testing.T) {
 	cfg, err := Load(writeTempConfig(t, `
+storage: { driver: sqlite, path: test.db }
 system_prompt: |
   Jesteś asystentem {{model_id}}.
 providers:
@@ -447,6 +476,7 @@ models:
 }
 
 const mcpConfig = `
+storage: { driver: sqlite, path: test.db }
 max_tool_iterations: 5
 mcp_servers:
   - name: web-browse
@@ -568,6 +598,167 @@ func TestModelMCPJSONRoundTrip(t *testing.T) {
 			}
 			if (back.MCP != nil) != tc.want || len(back.MCP) != len(spec.MCP) {
 				t.Fatalf("round trip MCP = %#v, want %#v", back.MCP, spec.MCP)
+			}
+		})
+	}
+}
+
+func TestParsePrice(t *testing.T) {
+	valid := map[string]Price{
+		"0":        0,
+		"0.15":     150000,
+		"1.5":      1500000,
+		"10":       10000000,
+		"0.000001": 1,
+		"1000000":  MaxPriceMicros,
+		"+2.25":    2250000,
+	}
+	for in, want := range valid {
+		got, err := ParsePrice(in)
+		if err != nil {
+			t.Errorf("ParsePrice(%q): %v", in, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("ParsePrice(%q) = %d, want %d", in, got, want)
+		}
+	}
+	invalid := []string{"", "-1", "1.1234567", "abc", "1,5", "1000000.1", "1.2.3", "."}
+	for _, in := range invalid {
+		if got, err := ParsePrice(in); err == nil {
+			t.Errorf("ParsePrice(%q) = %d, want error", in, got)
+		}
+	}
+	if s := Price(1500000).String(); s != "1.5" {
+		t.Errorf("String() = %q, want 1.5", s)
+	}
+	if s := Price(1).String(); s != "0.000001" {
+		t.Errorf("String() = %q, want 0.000001", s)
+	}
+	if s := Price(0).String(); s != "0" {
+		t.Errorf("String() = %q, want 0", s)
+	}
+	data, err := json.Marshal(Price(1500000))
+	if err != nil || string(data) != `"1.5"` {
+		t.Errorf("MarshalJSON = %s, %v; want \"1.5\"", data, err)
+	}
+	var back Price
+	if err := json.Unmarshal([]byte(`"0.25"`), &back); err != nil || back != 250000 {
+		t.Errorf("UnmarshalJSON = %d, %v; want 250000", back, err)
+	}
+}
+
+func TestLoadBillingConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, `
+storage: { driver: sqlite, path: test.db }
+accounts:
+  registration_enabled: true
+  session_ttl: 24h
+  bcrypt_cost: 4
+billing:
+  unit: { singular: Kredyt, plural: Kredyty, symbol: "K" }
+  default_method: credits
+  registration: { allow_method_choice: true }
+  methods:
+    credits:
+      enabled: true
+      self_service: true
+      allow_negative_balance: true
+  default_prices:
+    prompt: 0.15
+    completion: 0.6
+providers:
+  - name: p
+    type: ollama
+    url: http://127.0.0.1:11434
+models:
+  - id: base
+    provider: p
+    context_window: 4096
+    pricing:
+      prompt: 0.10
+      completion: 0.40
+  - id: derived
+    based_on: base
+    pricing:
+      completion: 0.25
+`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Accounts.BcryptCost != 4 || cfg.Accounts.SessionTTL.Duration != 24*time.Hour || !cfg.Accounts.RegistrationEnabled {
+		t.Errorf("accounts = %+v", cfg.Accounts)
+	}
+	if cfg.Billing.Unit.Singular != "Kredyt" || cfg.Billing.Unit.Plural != "Kredyty" || cfg.Billing.Unit.Symbol != "K" {
+		t.Errorf("unit = %+v", cfg.Billing.Unit)
+	}
+	credits := cfg.Billing.Methods["credits"]
+	if !credits.IsEnabled() || !credits.IsSelfService() || !credits.NegativeAllowed() || credits.Title != "Credits" {
+		t.Errorf("credits method = %+v", credits)
+	}
+	free := cfg.Billing.Methods["free"]
+	if !free.IsEnabled() || !free.IsSelfService() {
+		t.Errorf("free defaults = %+v", free)
+	}
+	if cfg.Billing.Methods["pay_per_token"].IsEnabled() {
+		t.Error("pay_per_token should default to disabled")
+	}
+	if cfg.Billing.DefaultPrices.Prompt == nil || *cfg.Billing.DefaultPrices.Prompt != 150000 {
+		t.Errorf("default prompt price = %v", cfg.Billing.DefaultPrices.Prompt)
+	}
+
+	models, err := cfg.ResolveModels()
+	if err != nil {
+		t.Fatalf("ResolveModels: %v", err)
+	}
+	derived := models[1]
+	if derived.Pricing == nil || derived.Pricing.Prompt == nil || *derived.Pricing.Prompt != 100000 ||
+		derived.Pricing.Completion == nil || *derived.Pricing.Completion != 250000 || derived.Pricing.Thinking != nil {
+		t.Errorf("derived pricing = %+v", derived.Pricing)
+	}
+}
+
+func TestLoadBillingDefaults(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, `
+storage: { dsn: postgres://localhost/db }
+`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Accounts.SessionTTL.Duration != DefaultSessionTTL || cfg.Accounts.BcryptCost != DefaultBcryptCost {
+		t.Errorf("account defaults = %+v", cfg.Accounts)
+	}
+	if cfg.Billing.Unit.Singular != DefaultBillingUnitSingular || cfg.Billing.Unit.Plural != "Credits" {
+		t.Errorf("unit defaults = %+v", cfg.Billing.Unit)
+	}
+	if cfg.Billing.DefaultMethod != DefaultBillingMethod {
+		t.Errorf("default method = %q", cfg.Billing.DefaultMethod)
+	}
+	if !cfg.Billing.Methods["free"].IsEnabled() || cfg.Billing.Methods["credits"].IsEnabled() {
+		t.Errorf("method defaults = %+v", cfg.Billing.Methods)
+	}
+}
+
+func TestLoadInvalidBilling(t *testing.T) {
+	cases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"default method disabled", "billing:\n  default_method: credits\n", `method "credits" must be enabled`},
+		{"unknown default method", "billing:\n  default_method: magic\n", `unknown method "magic"`},
+		{"unknown method key", "billing:\n  methods:\n    barter: { enabled: true }\n", `unknown method "barter"`},
+		{"method choice without self service", "billing:\n  registration: { allow_method_choice: true }\n  methods:\n    free: { self_service: false }\n", "requires at least one enabled method with self_service: true"},
+		{"bcrypt cost too low", "accounts:\n  bcrypt_cost: 2\n", "accounts.bcrypt_cost: must be between 4 and 31"},
+		{"negative price", "billing:\n  default_prices:\n    prompt: -1\n", "must not be negative"},
+		{"price too large", "billing:\n  default_prices:\n    prompt: 1000001\n", "exceeds the maximum"},
+		{"too many decimals", "billing:\n  default_prices:\n    prompt: 0.1234567\n", "more than 6 decimal places"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTempConfig(t, "storage: { driver: sqlite, path: test.db }\n"+tc.extra))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
 	}

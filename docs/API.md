@@ -6,13 +6,29 @@ All `/v1/...` endpoints require authentication unless `auth.mode: open` is set
 in the config:
 
 ```
-Authorization: Bearer <api-key>
+Authorization: Bearer <token>
 ```
 
-Keys carry scopes: `chat` (chat completions), `models:read` (models and
-catalog) and `admin` (custom model management). A missing key returns `401`
-with code `missing_api_key`; an unknown or revoked key returns `401` with
-`invalid_api_key`; a missing scope returns `403` with `insufficient_scope`.
+Two kinds of bearer tokens exist:
+
+- **API keys** (`otk_...`) — created with the CLI, the admin API or an account
+  session; used for chat, models, catalog and all admin endpoints. They carry
+  scopes: `chat` (chat completions), `models:read` (models and catalog) and
+  `admin` (custom models and account/billing administration). A key bound to a
+  disabled account is rejected with `403 account_disabled`.
+- **Account session tokens** (`ots_...`) — returned by
+  `POST /v1/tokenizer/auth/register` and `POST /v1/tokenizer/auth/login`; used
+  for `POST /v1/tokenizer/auth/logout` and `/v1/tokenizer/account/*`.
+
+Public endpoints (no authentication): `GET /v1/tokenizer/billing/methods`,
+`GET /v1/tokenizer/plans`, `POST /v1/tokenizer/auth/register`,
+`POST /v1/tokenizer/auth/login`, `GET /healthz` and `GET /readyz`.
+
+A missing key returns `401` with code `missing_api_key`; an unknown or revoked
+key returns `401` with `invalid_api_key`; a missing scope returns `403` with
+`insufficient_scope`; a missing, unknown, expired or revoked session token
+returns `401` with `invalid_session`; a disabled account returns `403` with
+`account_disabled`.
 
 ## Error format
 
@@ -34,6 +50,56 @@ Common codes: `invalid_request`, `invalid_body`, `invalid_thinking_mode`,
 `provider_unavailable`, `upstream_timeout`, `upstream_error`,
 `upstream_bad_request`, `rate_limited`, `tool_iteration_limit`, `not_found`,
 `invalid_model`, `model_exists`, `not_custom_model`, `model_in_use`.
+
+Account and billing codes:
+
+| HTTP | Type | Code | Meaning |
+|---|---|---|---|
+| 400 | `invalid_request_error` | `invalid_email` | e-mail address is not valid |
+| 400 | `invalid_request_error` | `weak_password` | password shorter than 8 characters (or longer than 72 bytes) |
+| 400 | `invalid_request_error` | `billing_method_not_allowed` | method unknown, disabled, not self-service, or invalid override |
+| 400 | `invalid_request_error` | `invalid_amount` | malformed, negative or zero amount/allowance |
+| 400 | `invalid_request_error` | `invalid_plan` | invalid plan definition |
+| 400 | `invalid_request_error` | `plan_archived` | cannot subscribe to or switch to an archived plan |
+| 401 | `invalid_request_error` | `invalid_credentials` | wrong e-mail or password |
+| 401 | `invalid_request_error` | `invalid_session` | missing/expired/revoked session token |
+| 402 | `billing_error` | `insufficient_credits` | credits method and balance exhausted on chat |
+| 402 | `billing_error` | `quota_exceeded` | active subscription allowance exhausted with `overage: block` |
+| 403 | `permission_error` | `registration_disabled` | self-registration is disabled |
+| 403 | `permission_error` | `account_disabled` | account (or its API key/session) is disabled |
+| 404 | `invalid_request_error` | `account_not_found`, `group_not_found`, `plan_not_found`, `subscription_not_found`, `key_not_found` | resource does not exist |
+| 409 | `invalid_request_error` | `email_exists`, `group_name_exists`, `plan_slug_exists` | unique value already used |
+| 409 | `invalid_request_error` | `plan_in_use`, `subscription_exists`, `subscription_not_active` | plan has subscriptions / account already has an active subscription / subscription is not active |
+
+## Billing on chat requests
+
+`POST /v1/chat/completions` is billed for **account-bound API keys without
+the `admin` scope** (unbound keys and `auth.mode: open` are never charged).
+Before calling the engine, OpenTokenizer checks the account's active
+subscription and prepaid balance. If the request is not allowed, it returns
+`402` with type `billing_error`:
+
+```json
+{
+  "error": {
+    "message": "insufficient Credits: top up your account balance",
+    "type": "billing_error",
+    "param": null,
+    "code": "insufficient_credits"
+  }
+}
+```
+
+- `quota_exceeded` — the active subscription's period allowance is used up and
+  the plan's `overage` is `block`.
+- `insufficient_credits` — the account uses the `credits` method,
+  `allow_negative_balance` is `false`, the model has a non-zero tariff and the
+  balance is at or below zero.
+
+When a request completes, its cost and billing effect are stored atomically in
+the ledger (see [Billing, accounts and plans](#billing-accounts-and-plans)).
+Evaluation rules and price precedence are described in
+[CONFIG.md](CONFIG.md#billing).
 
 ## `POST /v1/chat/completions`
 
@@ -233,6 +299,13 @@ Models with full metadata. Scope: `models:read`.
 {
   "object": "list",
   "source": "local",
+  "billing": {
+    "unit": { "singular": "Credit", "plural": "Credits", "symbol": "cr" },
+    "default_method": "free",
+    "methods": [
+      { "name": "free", "title": "Free", "description": "No charges", "self_service": true, "enabled": true }
+    ]
+  },
   "data": [
     {
       "id": "qwen3-30b",
@@ -244,7 +317,8 @@ Models with full metadata. Scope: `models:read`.
       "capabilities": ["chat"],
       "thinking": { "default": "medium", "modes": ["off", "high", "low", "medium"] },
       "has_system_prompt": true,
-      "status": "available"
+      "status": "available",
+      "pricing": { "prompt": "0.15", "completion": "0.6", "thinking": "0.6" }
     }
   ]
 }
@@ -254,6 +328,12 @@ Models with full metadata. Scope: `models:read`.
   check of the model's provider.
 - `source` is `local` for models loaded from the config file; it leaves room
   for a future central hub.
+- `billing` carries the configured display unit, default method and all
+  configured methods (enabled flag included) so frontends can render billing
+  information.
+- `pricing` (omitted when the model's global tariff is zero) shows the default
+  prices per 1M tokens in billing units; the per-account view with overrides is
+  available at `GET /v1/tokenizer/account/billing`.
 - `max_output_tokens` is omitted when not configured.
 - `based_on` (only on derived models) shows the base model id; the rest of the
   entry already carries the resolved metadata (`context_window`,
@@ -276,7 +356,7 @@ Returns `404 model_not_found` when the id is not in the catalog.
 
 Runtime management of derived models. All endpoints require scope `admin`.
 Changes take effect immediately in the catalog and in chat, and are persisted
-in SQLite across restarts. Model definitions follow the same fields and
+in the database across restarts. Model definitions follow the same fields and
 validation rules as the `models[]` section of the config file
 (see [CONFIG.md](CONFIG.md)).
 
@@ -326,6 +406,395 @@ Deletes a custom model. Returns `204`.
 - `400 not_custom_model` — the model is defined in the config file.
 - `404 model_not_found` — no such custom model.
 - `409 model_in_use` — another custom model is `based_on` this one.
+
+## Billing, accounts and plans
+
+Billing has three layers: **accounts** (users with prepaid credits),
+**account groups** (shared overrides, e.g. partners) and **subscription plans
+and subscriptions** stored in the database. Global configuration (methods,
+display unit, default prices, registration choices) lives in YAML — see
+[CONFIG.md](CONFIG.md#billing).
+
+Monetary values are returned in two forms: decimal strings in the configured
+display unit (`balance`, `amount`, `cost`, `credit_allowance`, ...) and exact
+integer `_micros` values (1 unit = 1,000,000 micros). Ledger entries contain
+`amount` (balance change), `cost` (usage cost) and `balance` (balance after
+the entry).
+
+### Public endpoints
+
+#### `GET /v1/tokenizer/billing/methods`
+
+No authentication. Lists the billing methods available for self-service
+registration (enabled + `self_service: true`) plus the unit and default
+method, so frontends can build payment switchers in any place:
+
+```json
+{
+  "object": "list",
+  "default_method": "free",
+  "allow_method_choice": true,
+  "unit": { "singular": "Credit", "plural": "Credits", "symbol": "cr" },
+  "methods": [
+    { "name": "free", "title": "Free", "description": "No charges", "self_service": true, "enabled": true },
+    { "name": "credits", "title": "Credits", "description": "Prepaid credits", "self_service": true, "enabled": true }
+  ]
+}
+```
+
+#### `GET /v1/tokenizer/plans`
+
+No authentication. Lists `active` subscription plans
+(`{"object": "list", "data": [...]}`). Add `?include_archived=true` to include
+archived plans; this requires an API key with the `admin` scope (`403
+insufficient_scope` otherwise).
+
+A plan object:
+
+```json
+{
+  "id": 1,
+  "slug": "starter",
+  "name": "Starter",
+  "description": "For small projects",
+  "status": "active",
+  "period": "monthly",
+  "basis": "tokens",
+  "overage": "block",
+  "token_quota": 1000000,
+  "price_cents": 1900,
+  "currency": "PLN",
+  "created_at": "2026-01-01T10:00:00Z",
+  "updated_at": "2026-01-01T10:00:00Z"
+}
+```
+
+- `period`: `monthly` | `yearly`.
+- `basis`: `tokens` (uses `token_quota`, raw tokens per period) or `credits`
+  (uses `credit_allowance` / `credit_allowance_micros` in billing units).
+- `overage`: `block` (`402 quota_exceeded` after the allowance) or `fallback`
+  (continue with the account billing method).
+- `price_cents` and `currency` are informational for future payment plugins.
+
+#### `POST /v1/tokenizer/auth/register`
+
+No authentication (requires `accounts.registration_enabled: true`).
+
+Body:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "at-least-8-characters",
+  "display_name": "Anna",
+  "billing_method": "credits"
+}
+```
+
+`display_name` and `billing_method` are optional. `billing_method` may only be
+a method that is enabled and `self_service: true` with
+`billing.registration.allow_method_choice: true`; omit it to use the server
+default method. Returns `201`:
+
+```json
+{
+  "account": {
+    "id": 1,
+    "email": "user@example.com",
+    "display_name": "Anna",
+    "status": "active",
+    "created_at": "2026-01-01T10:00:00Z",
+    "updated_at": "2026-01-01T10:00:00Z",
+    "balance": "0",
+    "balance_micros": 0
+  },
+  "token": "ots_...",
+  "expires_at": "2026-01-31T10:00:00Z"
+}
+```
+
+Errors: `403 registration_disabled`, `400 invalid_email`, `400 weak_password`
+(min 8 characters, max 72 bytes), `400 billing_method_not_allowed`,
+`409 email_exists`.
+
+#### `POST /v1/tokenizer/auth/login`
+
+No authentication. Body `{"email": "...", "password": "..."}`. Returns `200`
+with the same `{account, token, expires_at}` shape as registration. Errors:
+`401 invalid_credentials`, `403 account_disabled`.
+
+### Account endpoints (session token `ots_`)
+
+Send `Authorization: Bearer ots_...`. Sessions expire after
+`accounts.session_ttl`.
+
+#### `POST /v1/tokenizer/auth/logout`
+
+Revokes the current session. Returns `204`.
+
+#### `GET /v1/tokenizer/account/me`
+
+```json
+{
+  "account": { "id": 1, "email": "user@example.com", "display_name": "Anna", "status": "active", "balance": "5", "balance_micros": 5000000, "...": "..." },
+  "group": { "id": 2, "name": "partners", "...": "..." },
+  "billing": {
+    "method": "credits",
+    "allow_negative_balance": false,
+    "unit": { "singular": "Credit", "plural": "Credits" },
+    "balance": "5",
+    "balance_micros": 5000000,
+    "subscription": null
+  },
+  "key_count": 1
+}
+```
+
+`group` is omitted when the account has no group; `subscription` is `null` or
+the active subscription status object described below.
+
+#### `GET /v1/tokenizer/account/billing`
+
+Effective billing settings and the resolved per-model tariffs for this
+account (including group and account price overrides):
+
+```json
+{
+  "method": "credits",
+  "allow_negative_balance": false,
+  "unit": { "singular": "Credit", "plural": "Credits" },
+  "subscription": null,
+  "tariffs": [
+    { "model_id": "qwen3-30b", "prompt": "0.1", "completion": "0.4", "thinking": "0.4" }
+  ]
+}
+```
+
+#### `GET /v1/tokenizer/account/ledger`
+
+Query: `limit` (default 50) and `before` (entry id cursor, exclusive).
+Returns `{"object": "list", "unit": {...}, "data": [...]}` with entries newest
+first:
+
+```json
+{
+  "id": 12,
+  "account_id": 1,
+  "ts": "2026-01-01T10:05:00Z",
+  "kind": "usage_consume",
+  "amount": "-0.000025",
+  "amount_micros": -25,
+  "cost": "0.000025",
+  "cost_micros": 25,
+  "balance": "4.999975",
+  "balance_micros": 4999975,
+  "usage_event_id": 34,
+  "model_id": "qwen3-30b",
+  "prompt_tokens": 11,
+  "completion_tokens": 7,
+  "note": "",
+  "created_by": "usage"
+}
+```
+
+`kind` is one of `topup`, `refund`, `adjustment`, `usage_charge` (pay-per-token
+metering, no balance change), `usage_consume` (credits deduction) or
+`plan_usage` (covered by a subscription, `note` is the plan slug).
+
+#### `GET /v1/tokenizer/account/keys`
+
+Lists the account's API keys (without the secret): `id`, `name`, `prefix`,
+`scopes`, `account_id`, `created_at`, `revoked_at` (when revoked).
+
+#### `POST /v1/tokenizer/account/keys`
+
+Body `{"name": "my-app"}`. Creates an API key bound to the account with fixed
+scopes `["chat", "models:read"]`. Returns `201`; the `key` field (`otk_...`) is
+shown only once:
+
+```json
+{
+  "id": 5,
+  "name": "my-app",
+  "prefix": "otk_ab12cd",
+  "scopes": ["chat", "models:read"],
+  "account_id": 1,
+  "created_at": "2026-01-01T10:00:00Z",
+  "key": "otk_..."
+}
+```
+
+#### `DELETE /v1/tokenizer/account/keys/{id}`
+
+Revokes one of the account's keys. Returns `204`; `400 invalid_request` for a
+bad id; `404 key_not_found` when the key does not exist, belongs to another
+account or is already revoked.
+
+### Admin endpoints (API key with scope `admin`)
+
+All routes below live under `/v1/tokenizer` and require `Authorization: Bearer
+otk_...` with the `admin` scope.
+
+#### Account groups
+
+- `GET /v1/tokenizer/account-groups` — list groups with `account_count`.
+- `POST /v1/tokenizer/account-groups` — body
+  `{"name": "partners", "description": "...", "billing": {...}}`; returns `201`.
+- `GET /v1/tokenizer/account-groups/{id}` — one group.
+- `PATCH /v1/tokenizer/account-groups/{id}` — partial update (`name`,
+  `description`, `billing`). Sending `billing: {}` clears the override.
+- `DELETE /v1/tokenizer/account-groups/{id}` — `204`; members are detached.
+
+A group object:
+
+```json
+{
+  "id": 1,
+  "name": "partners",
+  "description": "Partner accounts",
+  "billing": {
+    "billing_method": "pay_per_token",
+    "allow_negative_balance": false,
+    "pricing": { "prompt": "0.1", "completion": "0.4", "models": {} }
+  },
+  "account_count": 3,
+  "created_at": "2026-01-01T10:00:00Z",
+  "updated_at": "2026-01-01T10:00:00Z"
+}
+```
+
+`billing` is omitted when the group has no overrides. Unknown/disabled
+`billing_method` returns `400 billing_method_not_allowed`; duplicate names
+return `409 group_name_exists`.
+
+#### Accounts
+
+- `GET /v1/tokenizer/accounts` — list of account objects (with balances).
+- `POST /v1/tokenizer/accounts` — body
+  `{"email", "password", "display_name", "group_id", "billing"}` (`password`
+  optional — without it the account cannot log in until a password is set).
+  Returns `201` with the account detail below.
+- `GET /v1/tokenizer/accounts/{id}` — account detail:
+
+  ```json
+  {
+    "account": { "id": 1, "email": "user@example.com", "balance": "5", "...": "..." },
+    "group": { "id": 1, "name": "partners", "...": "..." },
+    "billing_overrides": { "billing_method": "credits" },
+    "effective_billing": {
+      "method": "credits",
+      "allow_negative_balance": false,
+      "unit": { "singular": "Credit", "plural": "Credits" },
+      "subscription": null
+    }
+  }
+  ```
+
+  `group` is omitted when unset; `billing_overrides` is omitted when empty.
+- `PATCH /v1/tokenizer/accounts/{id}` — partial update of `display_name`,
+  `status` (`active` | `disabled`), `password`, `group_id` (`0` detaches from
+  the group) and `billing` (`{}` clears overrides). Disabling an account also
+  revokes its sessions. Returns the updated account detail.
+- `POST /v1/tokenizer/accounts/{id}/credits` — manual balance change:
+
+  ```json
+  { "kind": "topup", "amount": "10", "note": "manual top-up" }
+  ```
+
+  `kind`: `topup` or `refund` (amount must be > 0) or `adjustment` (signed,
+  non-zero; negative amounts allowed). `amount` is a decimal string in billing
+  units with at most 6 fractional digits. Returns `201`:
+
+  ```json
+  {
+    "entry": { "id": 3, "kind": "topup", "amount": "10", "balance": "10", "...": "..." },
+    "balance": "10",
+    "balance_micros": 10000000
+  }
+  ```
+
+  Errors: `400 invalid_amount`, `400 invalid_request`, `404 account_not_found`.
+- `GET /v1/tokenizer/accounts/{id}/ledger` — same shape as the account ledger
+  (`limit`, `before` query parameters supported), including `account_id`.
+- `GET /v1/tokenizer/accounts/{id}/keys` — account's API keys.
+- `POST /v1/tokenizer/accounts/{id}/keys` — body `{"name": "...", "scopes": [...]}`
+  (`scopes` defaults to `["chat", "models:read"]`, any valid scopes accepted).
+  Returns `201` with the one-time `key`. The key is bound to the account and
+  billed according to its method unless it has the `admin` scope.
+
+#### Plans
+
+- `POST /v1/tokenizer/plans` — body:
+
+  ```json
+  {
+    "slug": "starter",
+    "name": "Starter",
+    "description": "For small projects",
+    "status": "active",
+    "period": "monthly",
+    "basis": "tokens",
+    "overage": "block",
+    "token_quota": 1000000,
+    "credit_allowance": null,
+    "price_cents": 1900,
+    "currency": "PLN"
+  }
+  ```
+
+  `status` defaults to `active`, `overage` to `block`. For `basis: "credits"`
+  set `credit_allowance` (decimal string, e.g. `"50"`) and omit `token_quota`;
+  for `basis: "tokens"` set `token_quota`. Returns `201` with the plan object.
+  Errors: `400 invalid_plan`, `400 invalid_amount`, `409 plan_slug_exists`.
+- `GET /v1/tokenizer/plans/{id}` — one plan (including archived).
+- `PATCH /v1/tokenizer/plans/{id}` — partial update of any plan field; the
+  merged plan is re-validated. Returns the updated plan.
+- `DELETE /v1/tokenizer/plans/{id}` — `204`; `409 plan_in_use` when the plan
+  has subscriptions (archive it instead).
+
+#### Subscriptions
+
+A subscription status object (returned by create/get/update and inside lists):
+
+```json
+{
+  "id": 2,
+  "plan_id": 1,
+  "plan_slug": "starter",
+  "plan_name": "Starter",
+  "status": "active",
+  "basis": "tokens",
+  "period": "monthly",
+  "overage": "block",
+  "current_period_start": "2026-01-01T10:00:00Z",
+  "current_period_end": "2026-02-01T10:00:00Z",
+  "auto_renew": true,
+  "tokens_used": 18,
+  "token_quota": 1000000,
+  "tokens_remaining": 999982
+}
+```
+
+For a `credits` plan the usage fields are `credits_used`,
+`credits_used_micros`, `credits_allowance`, `credits_allowance_micros`,
+`credits_remaining`, `credits_remaining_micros`. Usage fields are omitted when
+the subscription is not active. Reading an active subscription refreshes its
+period lazily (auto-renew advances the period until it covers now; without
+auto-renew it becomes `expired` at the end of the period).
+
+- `GET /v1/tokenizer/subscriptions?account_id=&status=` — list; `status` is
+  `active`, `canceled` or `expired`.
+- `POST /v1/tokenizer/subscriptions` — body
+  `{"account_id": 1, "plan_id": 1, "auto_renew": true}` (`auto_renew` default
+  `true`). Returns `201` with the subscription status object. Errors:
+  `400 plan_archived`, `409 subscription_exists` (one active subscription per
+  account), `404 account_not_found`, `404 plan_not_found`.
+- `GET /v1/tokenizer/subscriptions/{id}` — one subscription.
+- `PATCH /v1/tokenizer/subscriptions/{id}` — body `{"plan_id": 2, "auto_renew": false}`
+  (both optional; switching to an archived plan returns `400 plan_archived`).
+- `DELETE /v1/tokenizer/subscriptions/{id}` — cancels the active subscription
+  immediately and returns `204`; `409 subscription_not_active` when it is not
+  active.
 
 ## `GET /healthz`
 

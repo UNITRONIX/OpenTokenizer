@@ -16,7 +16,43 @@ auth:
   mode: keys                   # keys | open (default keys)
 
 storage:
-  path: openetokenizer.db      # SQLite database file (default openetokenizer.db)
+  driver: postgres             # postgres (default); sqlite is for tests only (see below)
+  dsn: postgres://openetokenizer:openetokenizer@127.0.0.1:5432/openetokenizer?sslmode=disable
+  max_open_conns: 10           # database connection pool size (default 10)
+
+accounts:
+  registration_enabled: false  # allow public self-registration (default false)
+  session_ttl: 720h            # login session lifetime (default 720h)
+  bcrypt_cost: 10              # password hash cost, 4..31 (default 10)
+
+billing:
+  unit:
+    singular: Credit           # display name for one billing unit (default Credit)
+    plural: Credits            # display name for many units (default <singular>s)
+    # symbol: cr               # optional short symbol shown by UIs
+  default_method: free         # free | credits | pay_per_token (default free)
+  registration:
+    allow_method_choice: false # let self-registration pick a self_service method
+  methods:
+    free:
+      enabled: true
+      self_service: true
+      title: Free
+      description: No charges
+    credits:
+      enabled: false
+      self_service: false
+      title: Credits
+      description: Prepaid credits
+      allow_negative_balance: false
+    pay_per_token:
+      enabled: false
+      self_service: false
+      title: Pay per token
+      description: Usage billed after the fact (postpaid)
+  default_prices:              # optional fallback prices per 1M tokens (in billing units)
+    prompt: "0"
+    completion: "0"
 
 system_prompt: |               # optional global prompt applied to every model
   Jesteś asystentem API OpenTokenizer.
@@ -63,19 +99,278 @@ models:
 | `OT_CONFIG` | path to the config file (when `--config` is not passed) |
 | `OT_SERVER_LISTEN` | `server.listen` |
 | `OT_AUTH_MODE` | `auth.mode` |
-| `OT_STORAGE_PATH` | `storage.path` |
+| `OT_STORAGE_DRIVER` | `storage.driver` |
+| `OT_STORAGE_DSN` | `storage.dsn` |
+| `OT_STORAGE_PATH` | `storage.path` (SQLite tests only) |
 
 ## `auth.mode`
 
 - `keys` — every API request needs `Authorization: Bearer <key>`. Keys are
-  created with `openetokenizer keys create`, stored only as SHA-256 hashes and
-  carry scopes:
+  generated with prefix `otk_`, stored only as SHA-256 hashes and carry scopes:
   - `chat` — use `POST /v1/chat/completions`
   - `models:read` — read `/v1/models` and `/v1/tokenizer/catalog`
   - `admin` — create, update and delete custom models at runtime
-    (`POST/PATCH/DELETE /v1/tokenizer/models`)
+    (`POST/PATCH/DELETE /v1/tokenizer/models`) and manage accounts, groups,
+    plans and subscriptions (`/v1/tokenizer/accounts...`, `/v1/tokenizer/plans...`,
+    `/v1/tokenizer/subscriptions...`, `/v1/tokenizer/account-groups...`)
 - `open` — no authentication; for local development only. Usage is still
   recorded (without a key).
+
+A key can be bound to a user account (`keys create --account <id>`, the admin
+API or the account session API). Only account-bound keys without the `admin`
+scope are billed — see [`billing`](#billing). Keys of a disabled account are
+rejected with `403 account_disabled`.
+
+Account login sessions use separate opaque tokens with prefix `ots_`, issued
+by `POST /v1/tokenizer/auth/register` and `POST /v1/tokenizer/auth/login` and
+accepted only by the `/v1/tokenizer/auth/logout` and `/v1/tokenizer/account/*`
+endpoints.
+
+## `storage`
+
+Production deployments use **PostgreSQL** (14 or newer). Tables, indexes and
+additive column migrations are created automatically on startup.
+
+```yaml
+storage:
+  driver: postgres             # default postgres
+  dsn: postgres://openetokenizer:openetokenizer@127.0.0.1:5432/openetokenizer?sslmode=disable
+  max_open_conns: 10           # default 10
+```
+
+- `driver: postgres` requires a non-empty `dsn`; `dsn` is any libpq/URL
+  connection string accepted by `pgx`.
+- `driver: sqlite` with `path: <file>` is supported only by the test suite.
+  The SQLite driver (`modernc.org/sqlite`) is imported only in `*_test.go`
+  files and is not linked into release builds, so production binaries fail at
+  startup with `driver: sqlite` — do not use SQLite in production.
+- `max_open_conns` sets the connection pool limit; `0` means the default `10`.
+- Environment overrides: `OT_STORAGE_DRIVER`, `OT_STORAGE_DSN`,
+  `OT_STORAGE_PATH`.
+
+## `accounts`
+
+```yaml
+accounts:
+  registration_enabled: false  # default false
+  session_ttl: 720h            # default 720h (30 days)
+  bcrypt_cost: 10              # 4..31, default 10
+```
+
+- `registration_enabled: true` allows account creation through
+  `POST /v1/tokenizer/auth/register`. When `false`, accounts are created by an
+  operator with the CLI (`openetokenizer accounts create`) or the admin API.
+- Passwords must be at least 8 characters and at most 72 bytes (bcrypt limit);
+  they are stored only as bcrypt hashes.
+- A successful registration or login returns an opaque session token (`ots_`)
+  valid for `session_ttl`; only its SHA-256 hash is stored in the database.
+- Disabling an account (`openetokenizer accounts disable <id>` or
+  `PATCH /v1/tokenizer/accounts/{id}` with `{"status": "disabled"}`) rejects
+  new logins, invalidates its sessions immediately and blocks its API keys
+  with `403 account_disabled`.
+
+## `billing`
+
+Billing is configured globally in YAML, then refined per account group and per
+account. Subscription **plans** and **subscriptions** live in the database and
+are managed with the CLI or the admin API (see [Plans and
+subscriptions](#plans-and-subscriptions-database)).
+
+### Display unit
+
+The operator chooses how the internal unit is displayed in the API, CLI and
+error messages:
+
+```yaml
+billing:
+  unit:
+    singular: Credit    # default Credit
+    plural: Credits     # default <singular>s
+    symbol: cr          # optional
+```
+
+Both internal and display values are stored as exact **micro-units**
+(1 unit = 1,000,000 micros) and rendered as decimal strings in API responses.
+
+### Methods
+
+Three methods are built in:
+
+| Method | Behaviour | Built-in defaults |
+|---|---|---|
+| `free` | no charges; usage is recorded only | `enabled: true`, `self_service: true` |
+| `credits` | prepaid balance; each request deducts its cost from the balance | `enabled: false`, `self_service: false`, `allow_negative_balance: false` |
+| `pay_per_token` | postpaid metering; each request records its cost in the ledger without deducting the balance | `enabled: false`, `self_service: false` |
+
+```yaml
+billing:
+  default_method: free
+  registration:
+    allow_method_choice: false
+  methods:
+    free:
+      enabled: true
+      self_service: true
+      title: Free
+      description: No charges
+    credits:
+      enabled: true
+      self_service: true
+      title: Credits
+      description: Prepaid credits
+      allow_negative_balance: false
+    pay_per_token:
+      enabled: true
+      self_service: false
+      title: Pay per token
+      description: Usage billed after the fact (postpaid)
+```
+
+- `default_method` must be enabled; unknown method names are rejected.
+- `enabled` — the method can be assigned to accounts/groups.
+- `self_service` — together with `enabled: true` and
+  `billing.registration.allow_method_choice: true`, the method may be chosen
+  by the user during self-registration (and appears in the public
+  `GET /v1/tokenizer/billing/methods` list). This lets a frontend render a
+  payment-switcher wherever it wants.
+- `title` and `description` are shown in the public methods list.
+- `allow_negative_balance` (credits) — when `false`, a request is rejected
+  with `402 insufficient_credits` while the balance is at or below zero and
+  the model tariff is non-zero. When `true`, requests continue and the balance
+  may become negative.
+
+### Prices
+
+Prices are given **per 1,000,000 tokens** in billing units, as decimal strings
+or numbers with at most 6 fractional digits (for example `"0.15"`). They are
+parsed without floating point into micro-units. The maximum is 1,000,000 units
+per 1M tokens. An explicit `0` means free.
+
+```yaml
+billing:
+  default_prices:
+    prompt: "0.15"
+    completion: "0.6"
+    thinking: "0.6"      # optional; falls back to completion
+
+models:
+  - id: qwen3-30b
+    # ...
+    pricing:
+      prompt: "0.1"
+      completion: "0.4"
+```
+
+Cost per request is computed separately for prompt, completion and thinking
+tokens, each rounded half-up to whole micro-units (`tokens * price / 1e6`),
+and summed. A `thinking` price left unset in every layer falls back to the
+effective `completion` price.
+
+**Price precedence** (higher wins; unset fields inherit):
+
+1. `billing.default_prices.prompt/completion/thinking`
+2. `models[].pricing.prompt/completion/thinking`
+3. group `pricing.prompt/completion/thinking`
+4. group `pricing.models.<model-id>.prompt/completion/thinking`
+5. account `pricing.prompt/completion/thinking`
+6. account `pricing.models.<model-id>.prompt/completion/thinking`
+
+Derived models (`based_on`) inherit the base model's `pricing` unless they
+override it (`merge` field by field).
+
+### Group and account overrides
+
+Billing settings of an account are resolved as **account override → group
+override → global config defaults** (`billing.default_method` and the method
+flags). Overrides are stored in the database as JSON in the account/group
+record and can be set with the CLI or the admin API:
+
+```yaml
+# YAML accepted by --billing-from-file and the admin API "billing" object
+billing_method: credits            # free | credits | pay_per_token
+allow_negative_balance: false
+pricing:
+  prompt: "0.1"                    # generic prices for this group/account
+  completion: "0.4"
+  models:
+    qwen3-30b:                     # model-specific prices win over generic
+      prompt: "0.05"
+      completion: "0.2"
+```
+
+CLI equivalents are flags `--method`, `--allow-negative-balance`,
+`--prompt-price`, `--completion-price`, `--thinking-price` and
+`--billing-from-file` on `accounts create|update` and `groups create|update`:
+
+```bash
+openetokenizer groups create --name partners --method pay_per_token \
+  --prompt-price 0.10 --completion-price 0.40
+openetokenizer accounts create --email partner@example.com --password '...' \
+  --group 1
+openetokenizer accounts update 2 --method credits --prompt-price 0.05
+```
+
+An override replaces the stored override object as a whole when updated.
+
+### Billing evaluation order
+
+Billing applies only to requests made with an API key that is bound to an
+account and does **not** carry the `admin` scope. Unbound keys (plain
+`keys create`) and `auth.mode: open` are never charged.
+
+For each billable request:
+
+1. **Active subscription** — if the account has an active subscription, usage
+   is counted against the plan's current period (tokens basis: total tokens;
+   credits basis: summed cost in micro-units).
+   - Within the allowance: the request is covered by the subscription and the
+     ledger gets a `plan_usage` entry (no balance change, `note` = plan slug).
+   - Allowance exhausted and `overage: block`: the request is rejected with
+     `402 quota_exceeded`.
+   - Allowance exhausted and `overage: fallback`: billing falls through to the
+     account's method below.
+2. **Account method** — `free` records usage only; `credits` pre-checks the
+   balance (see `allow_negative_balance`) and deducts the cost as
+   `usage_consume`; `pay_per_token` records the cost as `usage_charge` without
+   touching the balance.
+
+Ledger `kind` values: `topup`, `refund`, `adjustment`, `usage_charge`,
+`usage_consume`, `plan_usage`. Every entry stores the cost, token counts and
+the resulting balance (`balance_after_micros`).
+
+## Plans and subscriptions (database)
+
+Subscription plans and assigned subscriptions are **not** stored in YAML;
+they live in the database (`plans`, `subscriptions` tables) and are managed
+with the CLI or the admin API:
+
+```bash
+openetokenizer plans create --slug starter --name "Starter" \
+  --period monthly --basis tokens --token-quota 1000000 --overage block
+openetokenizer plans create --slug pro --name "Pro" \
+  --period monthly --basis credits --credit-allowance 50 --overage fallback
+openetokenizer subscriptions assign <account-id> <plan-slug> --auto-renew
+openetokenizer subscriptions show <account-id>
+```
+
+- `period`: `monthly` or `yearly` (calendar months/years, day clamped).
+- `basis`: `tokens` (quota is a raw token count) or `credits` (allowance is an
+  amount in billing units, e.g. `50`).
+- `overage`: `block` (`402 quota_exceeded`) or `fallback` (continue with the
+  account billing method after the allowance is used up).
+- `status`: `active` or `archived`. Archived plans cannot be assigned to new
+  subscriptions; existing subscriptions keep working. A plan with
+  subscriptions cannot be deleted (`409 plan_in_use`) — archive it instead.
+- An account can have only one active subscription
+  (`409 subscription_exists`).
+- Plan fields `price_cents` and `currency` are informational placeholders for
+  upcoming payment plugins (M6); no charges are made for them.
+- Renewal is lazy: whenever billing or account endpoints touch an active
+  subscription, the period advances automatically (`auto_renew: true`) until it
+  covers the current time; with `auto_renew: false` the subscription becomes
+  `expired` at the end of its period. Cancelling is immediate.
+- Period usage is computed from `usage_events` recorded for the account inside
+  the current period window.
 
 ## `providers[]`
 
@@ -121,6 +416,7 @@ from the engine.
 | `system_prompt` | no | prompt stored with the model, adds to the global prompt |
 | `inherit_system_prompt` | no | `false` excludes the global prompt for this model (default `true`) |
 | `mcp` | no | MCP server selection, see [MCP tool servers](#mcp-tool-servers) |
+| `pricing` | no | per-million-token prices for this model, see [`billing`](#billing) |
 
 > **Tip:** put measured values in `context_window`, not the model card maximum.
 > Integrators rely on this number to budget their requests.
@@ -163,11 +459,12 @@ Inheritance rules:
 
 - A derived model inherits every field of its base: `provider`,
   `upstream_model`, `context_window`, `max_output_tokens`, `capabilities`,
-  `thinking`, `generation`, `system_prompt`, `inherit_system_prompt`, `mcp`.
-  `id` and `display_name` are its own.
+  `thinking`, `generation`, `system_prompt`, `inherit_system_prompt`, `mcp`
+  and `pricing`. `id` and `display_name` are its own.
 - Any inherited field may be overridden. `generation` is merged field by field
   (overriding only `temperature` keeps the base `top_p` and `max_tokens`);
-  `thinking` and `capabilities` are replaced as a whole.
+  `thinking` and `capabilities` are replaced as a whole; `pricing` is merged
+  field by field.
 - `based_on` may chain (a derived model of a derived model). Cycles, unknown
   references and colliding ids are rejected by `config validate` and at startup.
 - The catalog exposes `based_on` and the resolved metadata (context window,
@@ -188,11 +485,11 @@ field; explicit request values always win:
 ### Runtime management (`custom_models` table)
 
 Derived models can also be created and edited without touching the config
-file. They are stored in the SQLite table `custom_models` (id, base, spec JSON,
-timestamps) and merged with config models in the catalog; an id collision with
-a config model is rejected.
+file. They are stored in the database table `custom_models` (id, base, spec
+JSON, timestamps) and merged with config models in the catalog; an id
+collision with a config model is rejected.
 
-- CLI (works directly on the database from `storage.path`):
+- CLI (connects to the configured database from the config file):
   - `openetokenizer models create --based-on gpt-oss --id cactus-xt --display-name "Cactus XT"`
     with optional `--system-prompt`, `--temperature`, `--top-p`, `--max-tokens`,
     `--mcp server1,server2` or `--no-mcp`, or `--from-file model.yaml`

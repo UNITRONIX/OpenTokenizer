@@ -1,5 +1,5 @@
 # OpenTokenizer configuration for Docker (see docker-compose.yml).
-# The container listens on 0.0.0.0 and keeps its database on the /data volume.
+# The container listens on 0.0.0.0 and stores data in the PostgreSQL service.
 # Ollama is expected on the Docker host (host.docker.internal).
 
 server:
@@ -10,7 +10,39 @@ auth:
   mode: keys
 
 storage:
-  path: /data/openetokenizer.db
+  driver: postgres
+  dsn: postgres://openetokenizer:openetokenizer@postgres:5432/openetokenizer?sslmode=disable
+  max_open_conns: 10
+
+accounts:
+  registration_enabled: false
+  session_ttl: 720h
+  bcrypt_cost: 10
+
+billing:
+  unit:
+    singular: Credit
+    plural: Credits
+  default_method: free
+  registration:
+    allow_method_choice: false
+  methods:
+    free:
+      enabled: true
+      self_service: true
+      title: Free
+      description: No charges
+    credits:
+      enabled: false
+      self_service: false
+      title: Credits
+      description: Prepaid credits
+      allow_negative_balance: false
+    pay_per_token:
+      enabled: false
+      self_service: false
+      title: Pay per token
+      description: Usage billed after the fact (postpaid)
 
 providers:
   - name: local-ollama

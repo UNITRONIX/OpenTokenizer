@@ -6,11 +6,15 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/UNITRONIX/OpenTokenizer/internal/config"
 )
 
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	st, err := Open(config.StorageConfig{Driver: "sqlite", Path: filepath.Join(t.TempDir(), "test.db")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +26,7 @@ func TestKeyLifecycle(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
-	key, err := st.CreateKey(ctx, "discord-bot", "otk_abcd1234", "hash1", []string{"chat", "models:read"})
+	key, err := st.CreateKey(ctx, "discord-bot", "otk_abcd1234", "hash1", []string{"chat", "models:read"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +201,7 @@ func TestToolCallsAuditAndLegacyMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := Open(path)
+	st, err := Open(config.StorageConfig{Driver: "sqlite", Path: path})
 	if err != nil {
 		t.Fatalf("Open legacy database: %v", err)
 	}

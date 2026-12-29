@@ -1,5 +1,10 @@
 # OpenTokenizer example configuration (native installation).
 #
+# Requires a PostgreSQL database (14+). Create one first, for example:
+#   docker run -d --name ot-postgres -p 5432:5432 \
+#     -e POSTGRES_USER=openetokenizer -e POSTGRES_PASSWORD=openetokenizer \
+#     -e POSTGRES_DB=openetokenizer postgres:17-alpine
+#
 # Validate it with:
 #   openetokenizer config validate --config configs/openetokenizer.example.yaml
 # Start the server with:
@@ -15,7 +20,54 @@ auth:
   mode: keys
 
 storage:
-  path: openetokenizer.db
+  driver: postgres
+  dsn: postgres://openetokenizer:openetokenizer@127.0.0.1:5432/openetokenizer?sslmode=disable
+  max_open_conns: 10
+  # SQLite is supported for tests only (not linked into release builds):
+  # driver: sqlite
+  # path: openetokenizer.db
+
+# Optional: user accounts (CLI/API login sessions and self-registration).
+# accounts:
+#   registration_enabled: false
+#   session_ttl: 720h
+#   bcrypt_cost: 10
+
+# Optional: billing methods, unit names and default prices. Plans and
+# subscriptions live in the database and are managed with the CLI/API
+# (`openetokenizer plans ...`, `openetokenizer subscriptions ...`).
+# billing:
+#   unit:
+#     singular: Credit
+#     plural: Credits
+#     # symbol: cr
+#   default_method: free          # free | credits | pay_per_token
+#   registration:
+#     allow_method_choice: false  # let users pick an enabled self_service method
+#   methods:
+#     free:
+#       enabled: true
+#       self_service: true
+#       title: Free
+#       description: No charges
+#     credits:
+#       enabled: true
+#       self_service: true
+#       title: Credits
+#       description: Prepaid credits
+#       allow_negative_balance: false
+#     pay_per_token:
+#       enabled: true
+#       self_service: false
+#       title: Pay per token
+#       description: Usage billed after the fact (postpaid)
+#   default_prices:               # per 1M tokens, in billing units
+#     prompt: "0.15"
+#     completion: "0.6"
+#   # Per-group/account overrides (billing_method, allow_negative_balance,
+#   # pricing, pricing.models.<id>) are stored in the database, e.g.:
+#   #   openetokenizer groups create --name partners --method pay_per_token \
+#   #     --prompt-price 0.10 --completion-price 0.40
 
 # Optional global system prompt, applied to every model. Per-model prompts add
 # to it; set `inherit_system_prompt: false` on a model to exclude it.
@@ -71,6 +123,12 @@ models:
     max_output_tokens: 8192
     # Add "tools" to let this model use client tools and MCP servers.
     capabilities: [chat]
+    # Optional per-model prices per 1M tokens (billing units), overriding
+    # billing.default_prices:
+    # pricing:
+    #   prompt: "0.10"
+    #   completion: "0.40"
+    #   thinking: "0.40"
     # mcp: []                 # optional: opt out of all global MCP servers
     # mcp: [everything]       # optional: attach only the listed servers
     # Each thinking mode sets one request parameter on the engine.

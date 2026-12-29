@@ -1,4 +1,19 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: openetokenizer
+      POSTGRES_PASSWORD: openetokenizer
+      POSTGRES_DB: openetokenizer
+    volumes:
+      - openetokenizer-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openetokenizer -d openetokenizer"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   openetokenizer:
     build: .
     image: openetokenizer:dev
@@ -7,10 +22,12 @@ services:
       - "${OT_PORT:-8080}:8080"
     volumes:
       - ./configs/docker.yaml:/etc/openetokenizer/config.yaml:ro
-      - openetokenizer-data:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
-  openetokenizer-data:
+  openetokenizer-pgdata:

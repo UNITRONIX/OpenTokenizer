@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/UNITRONIX/OpenTokenizer/internal/billing"
 	"github.com/UNITRONIX/OpenTokenizer/internal/catalog"
 	"github.com/UNITRONIX/OpenTokenizer/internal/config"
 	"github.com/UNITRONIX/OpenTokenizer/internal/provider"
@@ -175,6 +176,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 	mode, err := resolveThinkingMode(modelCfg, req.Thinking, req.ReasoningEffort)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_thinking_mode", err.Error())
+		return
+	}
+
+	if err := s.billing.Precheck(r.Context(), key, modelCfg); err != nil {
+		switch {
+		case errors.Is(err, billing.ErrInsufficientCredits):
+			writeAPIError(w, http.StatusPaymentRequired, "billing_error", "insufficient_credits",
+				fmt.Sprintf("insufficient %s: top up your account balance", s.billing.Unit().Plural))
+		case errors.Is(err, billing.ErrQuotaExceeded):
+			writeAPIError(w, http.StatusPaymentRequired, "billing_error", "quota_exceeded",
+				"the active subscription quota for the current period is exhausted")
+		default:
+			s.logger.Error("billing precheck failed", "model", modelCfg.ID, "err", err)
+			writeAPIError(w, http.StatusInternalServerError, "server_error", "internal_error",
+				"could not verify the account billing status")
+		}
 		return
 	}
 
@@ -484,10 +501,11 @@ func (s *Server) recordUsage(key *store.APIKey, modelCfg config.ModelConfig, u p
 	if key != nil {
 		ev.KeyID = key.ID
 		ev.KeyName = key.Name
+		ev.AccountID = key.AccountID
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.store.RecordUsage(ctx, ev); err != nil {
+	if err := s.billing.RecordUsage(ctx, ev, modelCfg, billing.Billable(key)); err != nil {
 		s.logger.Error("record usage failed", "err", err)
 	}
 }

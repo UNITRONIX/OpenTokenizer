@@ -32,6 +32,10 @@ func newRootCmd() *cobra.Command {
 		newKeysCmd(),
 		newUsageCmd(),
 		newMCPCmd(),
+		newAccountsCmd(),
+		newGroupsCmd(),
+		newPlansCmd(),
+		newSubscriptionsCmd(),
 	)
 	return root
 }

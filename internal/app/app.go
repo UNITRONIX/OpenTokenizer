@@ -32,7 +32,7 @@ func Build(cfg *config.Config, logger *slog.Logger) (*App, error) {
 		}
 		providers[pc.Name] = p
 	}
-	st, err := store.Open(cfg.Storage.Path)
+	st, err := store.Open(cfg.Storage)
 	if err != nil {
 		return nil, fmt.Errorf("open storage: %w", err)
 	}

@@ -12,8 +12,9 @@ prompts and MCP tool servers.
 | M2 — Custom models | Derived models on top of published models, generation defaults, runtime management | **Done** |
 | M3 — System prompts | Global and per-model system prompts | **Done** |
 | M4 — MCP tool servers | Global and per-model MCP servers, tool-calling loop | **Done** |
-| M5 — Accounts & credits | Users, AI credits, per-token billing | Planned |
-| M6 — Payments | Stripe + P24 plugins, then PayU, PayPal and others | Planned |
+| M5a — Accounts, credits & billing core | Accounts, groups, billing methods, credits ledger, plans and subscriptions in PostgreSQL | **Done** |
+| M5b — Billing follow-ups | Invoices, usage history exports, quota reservations, background renewal | Planned |
+| M6 — Payments | Stripe + P24 plugins (top-ups and subscriptions), then PayU, PayPal and others | Planned |
 | M7 — Web panel | Browser UI for operators | Planned |
 | M8 — Central hub | Optional hosted catalog and partner billing (hybrid mode) | Planned |
 | M9 — Integrations | Discord bot, game mods, SDKs | Planned |
@@ -257,13 +258,83 @@ OpenTokenizer acts as the MCP host and tool-calling orchestrator:
 
 ---
 
-## M5 — Accounts, credits and billing
+## M5a — Accounts, credits and billing core (done)
 
-- User accounts (self-registration, login sessions, API keys bound to users).
-- Credits with operator-chosen display names; balance, top-ups and ledger.
-- Usage-based billing: charge per produced token per model (prices in the
-  model config, optional model-level overrides), negative-balance blocking.
-- Usage history and invoices per account.
+**Goal:** the operator chooses how the API is monetized — prepaid credits,
+pay-per-token metering, subscriptions or a free tier — per account, per account
+group or by default, and names the billing unit however they want ("Credits",
+"Kredyty AI", "Tokens", …).
+
+- **Storage**: production database is **PostgreSQL** (pgx driver); SQLite is
+  used only by the test suite. Tables: `accounts`, `sessions`, `account_groups`,
+  `plans`, `subscriptions`, `billing_ledger`, plus `api_keys.account_id` and
+  `usage_events.cost_micros`.
+- **Accounts and sessions**: e-mail + password (bcrypt, 8–72 chars), opaque
+  session tokens (`ots_`, stored hashed), self-registration toggle, login,
+  logout, account disable (revokes sessions and blocks bound API keys).
+  Account-bound API keys (`otk_`) created via CLI, admin API or account API.
+- **Configurable billing methods** (`billing:` in YAML):
+  - `free`, `credits` and `pay_per_token`, each with `enabled`,
+    `self_service`, `title`, `description`, and `allow_negative_balance` for
+    credits; built-in defaults keep only `free` enabled.
+  - `billing.default_method`; precedence of method and flag settings is
+    account override → group override → config default.
+  - `billing.registration.allow_method_choice` plus a public
+    `GET /v1/tokenizer/billing/methods` list so any frontend can place payment
+    switchers wherever it wants.
+  - Account groups (for example "partners") carry shared overrides; accounts
+    inherit group settings and may override them.
+- **Pricing**: per 1,000,000 prompt/completion/thinking tokens in billing
+  units, parsed without floats into exact micro-units (6 decimals).
+  `billing.default_prices` → `models[].pricing` → group generic →
+  group model → account generic → account model; thinking falls back to
+  completion. Cost is computed per component with half-up rounding.
+- **Credits and ledger**: balance, atomic usage + charge transaction, ledger
+  kinds `topup`, `refund`, `adjustment`, `usage_charge`, `usage_consume`,
+  `plan_usage`; admin top-ups/adjustments via CLI and API; HTTP `402
+  insufficient_credits` pre-check when credits are exhausted.
+- **Subscription plans and subscriptions stored in the database** (not YAML):
+  - Basis `tokens` (token quota per period) or `credits` (credit allowance per
+    period); periods `monthly`/`yearly`; `overage`: `block` (`402
+    quota_exceeded`) or `fallback` (continue with the account billing method).
+  - One active subscription per account, lazy renewal/expiry
+    (`RefreshSubscription`: auto-renew advances the period; non-renewing
+    expires), archived plans still usable by existing subscriptions.
+  - Managed via CLI (`plans`, `subscriptions`) and admin API
+    (`/v1/tokenizer/plans`, `/v1/tokenizer/subscriptions`).
+- **API surface**: public methods/plans/auth endpoints; account session
+  endpoints (`/me`, billing with effective tariffs, ledger, keys); admin
+  endpoints for groups, accounts, credits, keys, plans and subscriptions.
+  Chat pre-check and usage recording cover account-bound non-admin keys; the
+  catalog exposes `billing` metadata and per-model default `pricing`.
+- **CLI**: `accounts create|list|show|update|disable|enable|topup|adjust|ledger`,
+  `groups create|list|update|delete`, `plans create|list|update|archive|delete`,
+  `subscriptions assign|list|show|cancel`, `keys create --account <id>`.
+- **Display unit**: `billing.unit.singular/plural/symbol` used by the API, CLI
+  and error messages.
+
+**Acceptance criteria (met)**
+
+- Register/login with sessions and create account-bound keys; disabled
+  account blocks login, sessions and keys.
+- Credits method: `402 insufficient_credits` at zero balance, top-up, usage
+  deducted in the ledger; `pay_per_token` records cost without balance change.
+- Group/account overrides win over defaults and change effective method and
+  prices in catalog/account billing.
+- Tokens and credits plans block with `402 quota_exceeded` or fall back to the
+  account method; lazy renewal and expiry work; plans/subscriptions persist in
+  PostgreSQL across restarts.
+- Tests cover SQLite (unit/integration) and an optional PostgreSQL integration
+  test (`OT_TEST_POSTGRES_DSN`).
+
+## M5b — Billing follow-ups
+
+- Invoices and per-account billing history exports; richer usage reports.
+- Quota reservations (pre-request cost estimation) and stricter postpaid
+  limits; credit purchase lots with expiry.
+- Optional background renewal/expiry worker and usage threshold alerts.
+- Order/payment-intent models prepared for M6 payment plugins (top-ups and
+  plan checkouts).
 
 ## M6 — Payments
 
@@ -271,8 +342,11 @@ OpenTokenizer acts as the MCP host and tool-calling orchestrator:
   1. **Stripe**
   2. **P24 / Przelewy24** (BLIK, fast transfers)
   3. then PayU, Tpay, PayPal and others
+- Plugins support both one-off credit top-ups and recurring subscription
+  checkout; they return a payment/checkout URL and are driven by billing
+  configuration from M5.
 - Webhook endpoint with signature verification, idempotent order state
-  machine, automatic credit top-up.
+  machine, automatic credit top-up or subscription activation/renewal.
 - Payment plugin contract documented in `docs/PLUGINS.md` alongside providers.
 
 ## M7 — Web panel

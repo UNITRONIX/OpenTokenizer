@@ -6,8 +6,8 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/openetokenizer ./cmd/openetokenizer
 
-# Runs as root inside the container so the /data volume is writable without
-# extra init steps; mount the config read-only and restrict port exposure.
+# Static distroless image; the database lives in an external PostgreSQL service
+# (see docker-compose.yml). Mount the config read-only and restrict exposure.
 FROM gcr.io/distroless/static-debian12
 
 COPY --from=build /out/openetokenizer /usr/local/bin/openetokenizer
