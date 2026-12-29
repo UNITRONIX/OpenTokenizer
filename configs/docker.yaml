@@ -1,0 +1,38 @@
+# OpenTokenizer configuration for Docker (see docker-compose.yml).
+# The container listens on 0.0.0.0 and keeps its database on the /data volume.
+# Ollama is expected on the Docker host (host.docker.internal).
+
+server:
+  listen: 0.0.0.0:8080
+  request_timeout: 180s
+
+auth:
+  mode: keys
+
+storage:
+  path: /data/openetokenizer.db
+
+providers:
+  - name: local-ollama
+    type: ollama
+    url: http://host.docker.internal:11434
+  # llama.cpp or any OpenAI-compatible server reachable from the container:
+  # - name: local-llamacpp
+  #   type: openai-compatible
+  #   url: http://host.docker.internal:8081/v1
+
+models:
+  - id: qwen3-30b
+    display_name: Qwen3 30B
+    provider: local-ollama
+    upstream_model: qwen3:30b
+    context_window: 32768
+    max_output_tokens: 8192
+    capabilities: [chat]
+    thinking:
+      default: medium
+      modes:
+        off:    { param: think, value: false }
+        low:    { param: think, value: low }
+        medium: { param: think, value: medium }
+        high:   { param: think, value: high }

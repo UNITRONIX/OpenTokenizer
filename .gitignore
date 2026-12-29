@@ -1,0 +1,17 @@
+# Binaries and build output
+/bin/
+/openetokenizer
+/openetokenizer.exe
+*.exe
+
+# Local runtime data
+/config.yaml
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Editor and tooling artifacts
+.idea/
+.vscode/
+.qoder/

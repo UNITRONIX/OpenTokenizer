@@ -1,0 +1,293 @@
+# OpenTokenizer roadmap
+
+This document is the living plan for OpenTokenizer. It records what is done
+and specifies the upcoming milestones, including model customization, system
+prompts and MCP tool servers.
+
+## Status
+
+| Milestone | Scope | Status |
+|---|---|---|
+| M1 — API core | Catalog, OpenAI-compatible chat, Ollama / llama.cpp / plugin providers, API keys, usage accounting, CLI, Docker | **Done** |
+| M2 — Custom models | Derived models on top of published models, generation defaults, runtime management | **Done** |
+| M3 — System prompts | Global and per-model system prompts | **Done** |
+| M4 — MCP tool servers | Global and per-model MCP servers, tool-calling loop | **Done** |
+| M5 — Accounts & credits | Users, AI credits, per-token billing | Planned |
+| M6 — Payments | Stripe + P24 plugins, then PayU, PayPal and others | Planned |
+| M7 — Web panel | Browser UI for operators | Planned |
+| M8 — Central hub | Optional hosted catalog and partner billing (hybrid mode) | Planned |
+| M9 — Integrations | Discord bot, game mods, SDKs | Planned |
+
+---
+
+## M2 — Custom models (derived models)
+
+**Goal:** an operator can take any published model (for example `gpt-oss`) and
+create a new model on top of it — named freely, for example `Cactus XT` — with
+its own defaults, thinking modes, system prompt and tool set. Several custom
+models can share one engine model, each behaving differently.
+
+### Config-based (phase A)
+
+```yaml
+models:
+  - id: gpt-oss
+    display_name: GPT-OSS 20B
+    provider: local-ollama
+    upstream_model: gpt-oss:20b
+    context_window: 32768
+    capabilities: [chat, tools]
+    thinking:
+      default: medium
+      modes:
+        off:    { param: think, value: false }
+        medium: { param: think, value: medium }
+        high:   { param: think, value: high }
+
+  - id: cactus-xt
+    based_on: gpt-oss          # inherits provider, upstream_model, context_window,
+                               # capabilities, thinking, mcp (unless overridden)
+    display_name: Cactus XT
+    system_prompt: "Jesteś Cactus XT — pomocny asystent..."
+    generation:                # defaults applied when the client omits a parameter
+      temperature: 0.6
+      top_p: 0.9
+      max_tokens: 2048
+    thinking:                  # optional: narrow or replace the modes
+      default: high
+      modes:
+        off:  { param: think, value: false }
+        high: { param: think, value: high }
+    mcp: [web-browse]          # optional, see M4
+```
+
+**Inheritance rules**
+
+- A derived model inherits every field of its base: `provider`,
+  `upstream_model`, `context_window`, `max_output_tokens`, `capabilities`,
+  `thinking`, `generation`, `system_prompt`, `mcp`.
+- Any inherited field may be overridden on the derived model. `id` and
+  `display_name` are its own.
+- `based_on` may chain (derived on derived); cycles and unknown references are
+  rejected by `config validate` and at load time.
+- Derived models are not published on their own; the base must exist.
+- The catalog exposes `based_on` and resolved metadata (context window,
+  capabilities, thinking), so integrators see a complete model entry.
+
+**Generation defaults:** `generation.temperature`, `generation.top_p`,
+`generation.max_tokens` are used when the request does not set the matching
+field. Explicit request values always win. `finish_reason`, limits and usage
+work as for base models.
+
+### Runtime management (phase B)
+
+Operators can create and edit derived models without editing the config file:
+
+- CLI:
+  - `openetokenizer models create --based-on gpt-oss --id cactus-xt --display-name "Cactus XT"`
+    (flags for `--system-prompt`, `--temperature`, etc. or `--from-file`)
+  - `openetokenizer models update <id> ...`
+  - `openetokenizer models delete <id>`
+- Admin API, with a new API key scope `admin` (keys CLI gains `admin` among
+  valid scopes):
+  - `POST /v1/tokenizer/models` — create a derived model (`{id, display_name, based_on, ...overrides}`)
+  - `PATCH /v1/tokenizer/models/{id}` — update overrides
+  - `DELETE /v1/tokenizer/models/{id}` — delete a derived model
+- Storage: new SQLite table `custom_models` (id, base, spec JSON, timestamps).
+  Models from the config file and from the database are merged into the
+  catalog; an id collision with a config model is rejected on write.
+- Validation on every write: `based_on` exists, no cycle, thinking default is
+  a defined mode, `max_output_tokens <= context_window`.
+
+**Acceptance criteria**
+
+- `config validate` reports unknown `based_on`, cycles, and colliding ids.
+- Chatting with `cactus-xt` reaches the base provider with the base
+  `upstream_model`, and applies the derived model's generation defaults and
+  thinking mode (verified on the captured upstream request body).
+- Catalog shows both models with `based_on` and resolved metadata.
+- Creating, updating and deleting a derived model via CLI/API works and is
+  persisted across server restarts.
+
+---
+
+## M3 — System prompts
+
+**Goal:** define a prompt that applies to every model in the configuration,
+and optionally a per-model prompt on top of it.
+
+### Config
+
+```yaml
+system_prompt: |
+  Jesteś asystentem API OpenTokenizer.
+  Odpowiadaj w języku użytkownika. Dzisiejsza data: {{date}}.
+
+providers: ...
+
+models:
+  - id: gpt-0ss
+    # ...
+    system_prompt: "Preferuj zwięzłe odpowiedzi z przykładami kodu."
+```
+
+- Top-level `system_prompt` is the **global default**: it applies to every
+  model in the config (including models without their own prompt).
+- Per-model `system_prompt` adds to the global one; both are combined in this
+  order: global → model → client's own system message(s).
+- `inherit_system_prompt: false` on a model excludes the global prompt for
+  that model.
+- Derived models (M2) inherit the base model's prompt unless overridden.
+
+### Assembly rules
+
+- Injected prompts become system message(s) prepended to `messages` sent to
+  the engine; client system messages stay in their original order after them.
+- Templates: `{{model_id}}`, `{{display_name}}`, `{{date}}` (YYYY-MM-DD),
+  `{{time}}` (HH:MM) are expanded per request.
+- Integrators can opt out of injected defaults for one request with
+  `"skip_default_system_prompt": true` (OpenTokenizer extension).
+- In the catalog each model exposes `has_system_prompt: true|false` (the text
+  itself stays private) so integrators know a default prompt is active.
+
+**Acceptance criteria**
+
+- Captured upstream requests contain the combined prompt first, then client
+  system messages, in the documented order for a global-only setup, a
+  global+model setup, a model with `inherit_system_prompt: false`, and a
+  derived model.
+- `skip_default_system_prompt: true` sends messages unchanged.
+- Template placeholders are expanded (date/time/model fields).
+
+---
+
+## M4 — MCP tool servers
+
+**Goal:** attach Model Context Protocol (MCP) servers to models so any model
+can use external tools — for example a global web-browsing server available to
+every model in the configuration.
+
+### Config
+
+```yaml
+mcp_servers:
+  - name: web-browse
+    description: Web browsing tools
+    transport: stdio            # stdio | http
+    command: npx                # stdio transport
+    args: ["-y", "@modelcontextprotocol/server-brave-search"]
+    env: { BRAVE_API_KEY: "..." }
+    # url: http://127.0.0.1:8765/mcp   # http transport instead of command/args
+    # headers: {}
+    timeout: 30s                # per tool call
+    tools: ["*"]                # optional allow-list of tool names
+
+models:
+  - id: gpt-oss
+    # ...
+    mcp: [web-browse]           # explicit selection; omitted = all global servers;
+                                # mcp: [] disables MCP for this model
+```
+
+- Servers under `mcp_servers:` are **global**: attached to every model in the
+  configuration by default.
+- A model may narrow the set with `mcp: [...]` or opt out with `mcp: []`.
+  Derived models (M2) inherit the base model's selection unless overridden.
+- Transports: `stdio` (spawn a local process, JSON-RPC over stdin/stdout) and
+  `http` (Streamable HTTP MCP endpoint). The official Go MCP SDK is used when
+  suitable; otherwise a minimal JSON-RPC client is implemented.
+- Connection lifecycle: connect lazily on first use, cache `tools/list`
+  results, reconnect with back-off, report server health in `/readyz` and in
+  `GET /v1/tokenizer/catalog/{id}` (`mcp_servers` with status).
+
+### Tool-calling loop
+
+OpenTokenizer acts as the MCP host and tool-calling orchestrator:
+
+1. Build the tools list: client-provided `tools` (OpenAI format, passed
+   through) plus tools of the model's attached MCP servers (filtered by the
+   server allow-list). Tools are offered only when the model declares the
+   `tools` capability.
+2. Send the request to the engine with tools (OpenAI-compatible `tools` /
+   Ollama `tools`).
+3. If the model answers with tool calls, execute each call through the MCP
+   client (`tools/call`), append the assistant tool-call message and the tool
+   result message, and repeat.
+4. Keep looping until the model produces a final answer, up to
+   `max_tool_iterations` (global config, default 8). On the limit, return the
+   last text answer or an `upstream_error` explaining the limit was reached.
+5. Client disconnect or request timeout cancels all pending tool calls.
+
+### Streaming and API surface
+
+- Standard OpenAI chunks: `delta.tool_calls` is emitted for tool calls, so
+  existing OpenAI clients see normal tool-calling behaviour.
+- Extension events, enabled with
+  `"stream_options": {"include_tool_events": true}`:
+  `{"object": "tokenizer.tool_event", "type": "tool_call_start|tool_result|tool_error", "server": "", "tool": "", "arguments": {}, ...}` —
+  useful for UIs showing "searching the web...".
+- Non-streaming responses return the final assistant message; the resolved
+  tool calls are listed in the extension field `tool_results`.
+- Catalog detail (`GET /v1/tokenizer/catalog/{id}`) lists attached MCP servers
+  and their available tools (`name`, `description`, `server`).
+
+### Safety and limits
+
+- Server-level tool allow-list (`tools:`); no unlisted tool is ever offered
+  to a model.
+- Per-tool-call timeout (`timeout`), result size cap (truncated with a note),
+  and iteration cap.
+- Tool executions are audited in a new SQLite table `tool_calls` (ts, key,
+  model, server, tool, duration, status) and counted in `usage_events`.
+- MCP credentials (`env`, `headers`) come from the config file and are never
+  returned by the API.
+
+**Acceptance criteria**
+
+- A mock MCP server (test fixture) exposes a tool; a model call that triggers
+  the tool yields a final answer built from the tool result, for both `stdio`
+  and `http` transports (verified in tests and manually with a real
+  web-browsing server).
+- Global server tools appear for every model in the catalog; `mcp: []` removes
+  them; a model-level selection works.
+- Streaming emits `tool_calls` deltas and, when requested, `tool_event`
+  chunks.
+- Iteration cap, tool allow-list, timeout, audit table and disconnect
+  cancellation are covered by tests.
+
+---
+
+## M5 — Accounts, credits and billing
+
+- User accounts (self-registration, login sessions, API keys bound to users).
+- Credits with operator-chosen display names; balance, top-ups and ledger.
+- Usage-based billing: charge per produced token per model (prices in the
+  model config, optional model-level overrides), negative-balance blocking.
+- Usage history and invoices per account.
+
+## M6 — Payments
+
+- Out-of-process payment plugins (same philosophy as M4 providers):
+  1. **Stripe**
+  2. **P24 / Przelewy24** (BLIK, fast transfers)
+  3. then PayU, Tpay, PayPal and others
+- Webhook endpoint with signature verification, idempotent order state
+  machine, automatic credit top-up.
+- Payment plugin contract documented in `docs/PLUGINS.md` alongside providers.
+
+## M7 — Web panel
+
+- Operator dashboard: catalog, custom models (M2), system prompts (M3), MCP
+  servers (M4), API keys, usage charts, payment settings (M6).
+
+## M8 — Central hub (hybrid)
+
+- Optional hosted service on top of the self-hosted core: public catalog of
+  operators, partner billing, license-aware catalog source. The catalog API
+  already carries a `source` field reserved for this.
+
+## M9 — Integrations
+
+- Ready-made Discord bot integration (slash commands, model picker, credits).
+- Game mod integrations and an integration guide.
+- Client SDKs (Python, TypeScript) generated from the API reference.

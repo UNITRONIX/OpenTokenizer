@@ -1,0 +1,119 @@
+# OpenTokenizer example configuration (native installation).
+#
+# Validate it with:
+#   openetokenizer config validate --config configs/openetokenizer.example.yaml
+# Start the server with:
+#   openetokenizer serve --config configs/openetokenizer.example.yaml
+
+server:
+  listen: 127.0.0.1:8080
+  request_timeout: 180s
+
+auth:
+  # "keys" requires Authorization: Bearer <key> (create keys with `openetokenizer keys create`).
+  # "open" disables authentication for local development.
+  mode: keys
+
+storage:
+  path: openetokenizer.db
+
+# Optional global system prompt, applied to every model. Per-model prompts add
+# to it; set `inherit_system_prompt: false` on a model to exclude it.
+# Placeholders {{model_id}}, {{display_name}}, {{date}} and {{time}} are
+# expanded on every request.
+# system_prompt: |
+#   Jesteś asystentem API OpenTokenizer.
+#   Odpowiadaj w języku użytkownika. Dzisiejsza data: {{date}}.
+
+# Optional MCP tool servers. Their tools are offered to models that declare the
+# "tools" capability; a model may narrow the selection with `mcp: [...]` or
+# disable MCP with `mcp: []`. Exposed tool names are mcp__<server>__<tool>.
+# max_tool_iterations: 8      # engine calls allowed in the tool loop (default 8)
+# mcp_servers:
+#   - name: everything
+#     description: Reference MCP tools (echo, etc.)
+#     transport: stdio
+#     command: npx
+#     args: ["-y", "@modelcontextprotocol/server-everything"]
+#     tools: ["*"]            # optional allow-list (default ["*"])
+#     timeout: 30s            # per tool call (default 30s)
+#   - name: remote
+#     transport: http
+#     url: http://127.0.0.1:8765/mcp
+#     headers: {}             # optional; env/headers are never exposed by the API
+
+providers:
+  # Ollama running on this machine (default port 11434).
+  - name: local-ollama
+    type: ollama
+    url: http://127.0.0.1:11434
+
+  # llama.cpp server (llama-server) exposes an OpenAI-compatible API.
+  # - name: local-llamacpp
+  #   type: openai-compatible
+  #   url: http://127.0.0.1:8081/v1
+
+  # External plugin: a separate process implementing the OpenAI-compatible
+  # plugin contract (see docs/PLUGINS.md).
+  # - name: my-plugin
+  #   type: external
+  #   url: http://127.0.0.1:9000
+  #   api_key: ""
+
+models:
+  - id: qwen3-30b
+    display_name: Qwen3 30B
+    provider: local-ollama
+    upstream_model: qwen3:30b
+    # Use the context window your hardware actually sustains, not the
+    # advertised model maximum.
+    context_window: 32768
+    max_output_tokens: 8192
+    # Add "tools" to let this model use client tools and MCP servers.
+    capabilities: [chat]
+    # mcp: []                 # optional: opt out of all global MCP servers
+    # mcp: [everything]       # optional: attach only the listed servers
+    # Each thinking mode sets one request parameter on the engine.
+    # "param" and "value" are passed at the top level of the upstream request
+    # unless "in_options: true" places them in Ollama's "options" object.
+    thinking:
+      default: medium
+      modes:
+        off:    { param: think, value: false }
+        low:    { param: think, value: low }
+        medium: { param: think, value: medium }
+        high:   { param: think, value: high }
+
+  # Example model served by llama.cpp through its OpenAI-compatible API:
+  # - id: qwen3-30b-llamacpp
+  #   display_name: Qwen3 30B (llama.cpp)
+  #   provider: local-llamacpp
+  #   upstream_model: qwen3-30b
+  #   context_window: 32768
+  #   max_output_tokens: 8192
+  #   capabilities: [chat]
+  #   thinking:
+  #     default: high
+  #     modes:
+  #       off:
+  #         param: chat_template_kwargs
+  #         value: { enable_thinking: false }
+  #       high:
+  #         param: reasoning_effort
+  #         value: high
+
+  # A custom (derived) model: inherits provider, upstream_model, context_window,
+  # capabilities and thinking from the base and overrides what it needs.
+  # - id: cactus-xt
+  #   based_on: qwen3-30b
+  #   display_name: Cactus XT
+  #   system_prompt: "Jesteś Cactus XT — pomocny asystent."
+  #   generation:        # defaults when the request omits the field
+  #     temperature: 0.6
+  #     top_p: 0.9
+  #     max_tokens: 2048
+  #   thinking:          # optional: narrow or replace the base modes
+  #     default: high
+  #     modes:
+  #       off:  { param: think, value: false }
+  #       high: { param: think, value: high }

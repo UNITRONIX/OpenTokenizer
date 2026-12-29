@@ -1,0 +1,16 @@
+services:
+  openetokenizer:
+    build: .
+    image: openetokenizer:dev
+    ports:
+      # Override the host port with OT_PORT when 8080 is already in use.
+      - "${OT_PORT:-8080}:8080"
+    volumes:
+      - ./configs/docker.yaml:/etc/openetokenizer/config.yaml:ro
+      - openetokenizer-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+volumes:
+  openetokenizer-data:
