@@ -16,6 +16,7 @@ import (
 	"github.com/UNITRONIX/OpenTokenizer/internal/catalog"
 	"github.com/UNITRONIX/OpenTokenizer/internal/config"
 	"github.com/UNITRONIX/OpenTokenizer/internal/mcp"
+	"github.com/UNITRONIX/OpenTokenizer/internal/payment"
 	"github.com/UNITRONIX/OpenTokenizer/internal/provider"
 	"github.com/UNITRONIX/OpenTokenizer/internal/store"
 )
@@ -34,6 +35,7 @@ type Server struct {
 	mcp       *mcp.Manager
 	store     *store.Store
 	billing   *billing.Engine
+	payments  *payment.Service
 	logger    *slog.Logger
 	mux       *http.ServeMux
 	startedAt time.Time
@@ -59,13 +61,15 @@ type authedHandler func(w http.ResponseWriter, r *http.Request, key *store.APIKe
 type sessionHandler func(w http.ResponseWriter, r *http.Request, sess *store.Session, acct *store.Account)
 
 func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider.Provider, mcpMgr *mcp.Manager, st *store.Store, logger *slog.Logger) *Server {
+	billingEngine := billing.New(cfg, st, logger)
 	s := &Server{
 		cfg:         cfg,
 		cat:         cat,
 		providers:   providers,
 		mcp:         mcpMgr,
 		store:       st,
-		billing:     billing.New(cfg, st, logger),
+		billing:     billingEngine,
+		payments:    payment.NewService(cfg, st, billingEngine, logger),
 		logger:      logger,
 		mux:         http.NewServeMux(),
 		startedAt:   time.Now(),
@@ -73,6 +77,8 @@ func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider
 	}
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
+	s.mux.HandleFunc("GET /v1/tokenizer/payments/providers", s.handlePaymentProviders)
+	s.mux.HandleFunc("POST /v1/tokenizer/payments/webhook/{provider}", s.handlePaymentWebhook)
 	s.mux.HandleFunc("GET /v1/models", s.requireScope(auth.ScopeModelsRead, s.handleListModels))
 	s.mux.HandleFunc("GET /v1/tokenizer/catalog", s.requireScope(auth.ScopeModelsRead, s.handleCatalog))
 	s.mux.HandleFunc("GET /v1/tokenizer/catalog/{id}", s.requireScope(auth.ScopeModelsRead, s.handleCatalogModel))
@@ -119,6 +125,8 @@ func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider
 	s.mux.HandleFunc("GET /v1/tokenizer/account/invoices", s.requireSession(s.handleAccountInvoices))
 	s.mux.HandleFunc("GET /v1/tokenizer/account/invoices/{id}", s.requireSession(s.handleAccountInvoice))
 	s.mux.HandleFunc("GET /v1/tokenizer/account/orders", s.requireSession(s.handleAccountOrders))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/orders/{id}", s.requireSession(s.handleAccountOrder))
+	s.mux.HandleFunc("POST /v1/tokenizer/account/checkout", s.requireSession(s.handleAccountCheckout))
 	s.mux.HandleFunc("GET /v1/tokenizer/account/alerts", s.requireSession(s.handleAccountAlerts))
 	s.mux.HandleFunc("GET /v1/tokenizer/account/credit-lots", s.requireSession(s.handleAccountCreditLots))
 	s.mux.HandleFunc("GET /v1/tokenizer/usage", s.requireScope(auth.ScopeAdmin, s.handleAdminUsage))
@@ -131,6 +139,9 @@ func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider
 	s.mux.HandleFunc("GET /v1/tokenizer/orders", s.requireScope(auth.ScopeAdmin, s.handleListOrders))
 	s.mux.HandleFunc("GET /v1/tokenizer/orders/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetOrder))
 	s.mux.HandleFunc("PATCH /v1/tokenizer/orders/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdateOrder))
+	s.mux.HandleFunc("POST /v1/tokenizer/orders/{id}/checkout", s.requireScope(auth.ScopeAdmin, s.handleAdminOrderCheckout))
+	s.mux.HandleFunc("GET /v1/tokenizer/payments/events", s.requireScope(auth.ScopeAdmin, s.handleListPaymentEvents))
+	s.mux.HandleFunc("GET /v1/tokenizer/payments/health", s.requireScope(auth.ScopeAdmin, s.handlePaymentHealth))
 	s.mux.HandleFunc("GET /v1/tokenizer/alerts", s.requireScope(auth.ScopeAdmin, s.handleAdminAlerts))
 	s.mux.HandleFunc("POST /v1/tokenizer/billing/maintenance", s.requireScope(auth.ScopeAdmin, s.handleRunMaintenance))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.requireScope(auth.ScopeChat, s.handleChatCompletions))

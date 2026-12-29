@@ -178,3 +178,59 @@ func TestPostgresBillingFollowups(t *testing.T) {
 		t.Fatalf("usage report = %+v, %v", rows, err)
 	}
 }
+
+func TestPostgresPaymentEvents(t *testing.T) {
+	ctx := context.Background()
+	st := openPostgresTestStore(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	acct, err := st.CreateAccount(ctx, "pg-pay-"+suffix+"@example.com", "hash", "PG", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, err := st.CreateOrder(ctx, Order{
+		AccountID: acct.ID, Kind: "topup", Provider: "stub", AmountCents: 1000, Currency: "PLN",
+		Metadata: `{"credits_micros":10000000}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := PaymentEventRecord{
+		Provider: "stub", EventID: "pg-evt-" + suffix, OrderID: order.ID, Type: "payment.paid",
+		ProviderRef: "pay-1", Payload: `{"id":"pg-evt"}`,
+	}
+	res, err := st.ProcessTopupPaidEvent(ctx, rec, 10_000_000, nil, "")
+	if err != nil || res.Status != PaymentStatusProcessed || !res.Applied {
+		t.Fatalf("ProcessTopupPaidEvent = %+v, %v", res, err)
+	}
+	if bal, _ := st.CreditBalance(ctx, acct.ID); bal != 10_000_000 {
+		t.Errorf("balance = %d, want 10000000", bal)
+	}
+	dup, err := st.ProcessTopupPaidEvent(ctx, rec, 10_000_000, nil, "")
+	if err != nil || dup.Status != PaymentStatusDuplicate || dup.Applied {
+		t.Fatalf("duplicate event = %+v, %v", dup, err)
+	}
+	if bal, _ := st.CreditBalance(ctx, acct.ID); bal != 10_000_000 {
+		t.Errorf("balance after duplicate = %d", bal)
+	}
+	events, err := st.ListPaymentEvents(ctx, order.ID, 10)
+	if err != nil || len(events) != 1 || events[0].Status != PaymentStatusProcessed {
+		t.Fatalf("payment events = %+v, %v", events, err)
+	}
+
+	plan, err := st.CreatePlan(ctx, Plan{Slug: "pg-pay-" + suffix, Name: "PG Pay", Period: "monthly", Basis: "tokens", TokenQuota: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subOrder, err := st.CreateOrder(ctx, Order{AccountID: acct.ID, Kind: "subscription", PlanID: plan.ID, Provider: "stub", AmountCents: 1999, Currency: "PLN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subRec := PaymentEventRecord{Provider: "stub", EventID: "pg-sub-" + suffix, OrderID: subOrder.ID, Type: "payment.paid"}
+	if res, err := st.ProcessSubscriptionPaidEvent(ctx, subRec, true); err != nil || res.Status != PaymentStatusProcessed || !res.Applied {
+		t.Fatalf("ProcessSubscriptionPaidEvent = %+v, %v", res, err)
+	}
+	sub, err := st.GetActiveSubscription(ctx, acct.ID)
+	if err != nil || sub == nil || sub.PlanID != plan.ID {
+		t.Fatalf("active subscription = %+v, %v", sub, err)
+	}
+}

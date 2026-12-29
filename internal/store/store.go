@@ -197,6 +197,19 @@ CREATE TABLE IF NOT EXISTS billing_alerts (
   UNIQUE(account_id, kind, period_key)
 );
 CREATE INDEX IF NOT EXISTS idx_billing_alerts_account ON billing_alerts(account_id);
+CREATE TABLE IF NOT EXISTS payment_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  order_id INTEGER NOT NULL DEFAULT 0,
+  type TEXT NOT NULL,
+  status TEXT NOT NULL,
+  message TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL DEFAULT '',
+  ts TEXT NOT NULL,
+  UNIQUE(provider, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_payment_events_order ON payment_events(order_id);
 `
 
 const postgresSchema = `
@@ -378,6 +391,19 @@ CREATE TABLE IF NOT EXISTS billing_alerts (
   UNIQUE(account_id, kind, period_key)
 );
 CREATE INDEX IF NOT EXISTS idx_billing_alerts_account ON billing_alerts(account_id);
+CREATE TABLE IF NOT EXISTS payment_events (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  provider TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  order_id BIGINT NOT NULL DEFAULT 0,
+  type TEXT NOT NULL,
+  status TEXT NOT NULL,
+  message TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL DEFAULT '',
+  ts TEXT NOT NULL,
+  UNIQUE(provider, event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_payment_events_order ON payment_events(order_id);
 `
 
 type dialect struct {
@@ -484,7 +510,7 @@ func openSQLite(path string) (*Store, error) {
 	}
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
 		if dir := filepath.Dir(path); dir != "." && dir != "" {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
 				return nil, fmt.Errorf("create database directory: %w", err)
 			}
 		}

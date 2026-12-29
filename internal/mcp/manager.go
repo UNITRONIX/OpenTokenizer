@@ -395,7 +395,7 @@ func (s *serverState) dial(ctx context.Context) (*sdk.ClientSession, error) {
 	client := sdk.NewClient(&sdk.Implementation{Name: "openetokenizer", Version: "0.1.0"}, nil)
 	switch s.cfg.Transport {
 	case "stdio":
-		cmd := exec.Command(s.cfg.Command, s.cfg.Args...)
+		cmd := exec.Command(s.cfg.Command, s.cfg.Args...) // #nosec G204 -- stdio MCP command is configured by the operator
 		env := os.Environ()
 		for k, v := range s.cfg.Env {
 			env = append(env, k+"="+v)

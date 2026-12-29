@@ -174,6 +174,7 @@ type Config struct {
 	Storage           StorageConfig     `yaml:"storage"`
 	Accounts          AccountsConfig    `yaml:"accounts"`
 	Billing           BillingConfig     `yaml:"billing"`
+	Payments          PaymentsConfig    `yaml:"payments"`
 	SystemPrompt      string            `yaml:"system_prompt"`
 	MaxToolIterations int               `yaml:"max_tool_iterations"`
 	MCPServers        []MCPServerConfig `yaml:"mcp_servers"`
@@ -278,6 +279,42 @@ type BillingAlertsConfig struct {
 type BillingWorkerConfig struct {
 	Enabled  bool     `yaml:"enabled" json:"enabled"`
 	Interval Duration `yaml:"interval" json:"interval"`
+}
+
+// PaymentsConfig configures out-of-process payment plugins (M6). Each plugin
+// runs as a separate HTTP service implementing the payment plugin contract
+// (see docs/PLUGINS.md) and signs normalized webhook events with its
+// WebhookSecret.
+type PaymentsConfig struct {
+	Enabled   bool                    `yaml:"enabled" json:"enabled"`
+	PublicURL string                  `yaml:"public_url" json:"public_url"`
+	Providers []PaymentProviderConfig `yaml:"providers" json:"providers"`
+}
+
+type PaymentProviderConfig struct {
+	Name          string            `yaml:"name" json:"name"`
+	Title         string            `yaml:"title" json:"title"`
+	Type          string            `yaml:"type" json:"type"`
+	URL           string            `yaml:"url" json:"url"`
+	APIKey        string            `yaml:"api_key" json:"api_key"`
+	Headers       map[string]string `yaml:"headers" json:"headers"`
+	WebhookSecret string            `yaml:"webhook_secret" json:"webhook_secret"`
+	Currency      string            `yaml:"currency" json:"currency"`
+	// CreditRate is the number of billing units granted per 1.00 currency
+	// unit for top-up checkouts (e.g. "1" => 100 cents buys 1 Credit).
+	CreditRate *Price `yaml:"credits_per_unit" json:"credits_per_unit,omitempty"`
+	Enabled    *bool  `yaml:"enabled" json:"enabled,omitempty"`
+}
+
+func (p PaymentProviderConfig) IsEnabled() bool {
+	return p.Enabled == nil || *p.Enabled
+}
+
+func (p PaymentProviderConfig) CreditRateMicros() int64 {
+	if p.CreditRate == nil {
+		return 0
+	}
+	return int64(*p.CreditRate)
 }
 
 type MCPServerConfig struct {
@@ -400,7 +437,7 @@ var (
 )
 
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- config path is provided by the operator
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
@@ -477,6 +514,19 @@ func (c *Config) applyDefaults() {
 		}
 		if m.Capabilities == nil {
 			m.Capabilities = []string{}
+		}
+	}
+	for i := range c.Payments.Providers {
+		p := &c.Payments.Providers[i]
+		if p.Type == "" {
+			p.Type = "external"
+		}
+		if p.Title == "" {
+			p.Title = p.Name
+		}
+		if p.Enabled == nil {
+			enabled := true
+			p.Enabled = &enabled
 		}
 	}
 	c.applyAccountAndBillingDefaults()
@@ -965,6 +1015,35 @@ func (c *Config) Validate() error {
 	}
 	if c.Billing.Worker.Interval.Duration < 0 {
 		add("billing.worker.interval: must not be negative")
+	}
+	if strings.TrimSpace(c.Payments.PublicURL) != "" {
+		u, err := url.Parse(c.Payments.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("payments.public_url: must be a valid http:// or https:// address, got %q", c.Payments.PublicURL)
+		}
+	}
+	paymentNames := map[string]bool{}
+	for i, p := range c.Payments.Providers {
+		prefix := fmt.Sprintf("payments.providers[%d]", i)
+		if p.Name == "" {
+			add("%s: name is required", prefix)
+		} else if !mcpNamePattern.MatchString(p.Name) {
+			add("%s: name %q may only contain letters, digits and . _ -", prefix, p.Name)
+		} else if paymentNames[p.Name] {
+			add("%s: duplicate payment provider name %q", prefix, p.Name)
+		} else {
+			paymentNames[p.Name] = true
+		}
+		if p.Type != "" && p.Type != "external" {
+			add("%s (%s): type must be \"external\"", prefix, p.Name)
+		}
+		u, err := url.Parse(p.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			add("%s (%s): url must be a valid http:// or https:// address, got %q", prefix, p.Name, p.URL)
+		}
+		if p.IsEnabled() && strings.TrimSpace(p.WebhookSecret) == "" {
+			add("%s (%s): webhook_secret is required for enabled payment providers", prefix, p.Name)
+		}
 	}
 	if c.MaxToolIterations < 0 {
 		add("max_tool_iterations: must not be negative")

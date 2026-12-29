@@ -1,0 +1,361 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  schedule:
+    - cron: "30 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Vet, format and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: |
+          go test -race -shuffle=on -count=1 -timeout=10m \
+            -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Coverage summary
+        run: |
+          go tool cover -func=coverage.out | tail -n 1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.out
+          if-no-files-found: ignore
+          retention-days: 7
+
+  postgres:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: openetokenizer
+          POSTGRES_PASSWORD: openetokenizer
+          POSTGRES_DB: openetokenizer
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U openetokenizer -d openetokenizer"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      OT_TEST_POSTGRES_DSN: "postgres://openetokenizer:openetokenizer@127.0.0.1:5432/openetokenizer?sslmode=disable"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run PostgreSQL integration tests
+        run: |
+          go test -race -count=1 -shuffle=on -timeout=10m -v \
+            ./internal/store/ -run TestPostgres
+
+  build:
+    name: Build server (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build server binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          output="dist/openetokenizer"
+          if [ "$GOOS" = "windows" ]; then
+            output="${output}.exe"
+          fi
+          go build -trimpath -ldflags="-s -w" -o "$output" ./cmd/openetokenizer
+          ls -lh "$output"
+
+      - name: Smoke test server binary
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: ./dist/openetokenizer --help
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: openetokenizer-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  plugins:
+    name: Build payment plugins
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build payment plugins
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o dist/ot-payment-stripe ./cmd/ot-payment-stripe
+          go build -trimpath -ldflags="-s -w" -o dist/ot-payment-p24 ./cmd/ot-payment-p24
+          ls -lh dist
+
+      - name: Upload payment plugins
+        uses: actions/upload-artifact@v7
+        with:
+          name: openetokenizer-plugins-linux-amd64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  govulncheck:
+    name: Go vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  gosec:
+    name: Go static security analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run gosec
+        run: |
+          go run github.com/securego/gosec/v2/cmd/gosec@v2.31.0 \
+            -severity medium -fmt sarif -out gosec.sarif ./...
+
+      - name: Upload gosec SARIF
+        if: >-
+          always() && (github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gosec.sarif
+          category: gosec
+
+  trivy:
+    name: Repository security scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run Trivy filesystem scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          limit-severities-for-sarif: true
+          format: sarif
+          output: trivy-fs.sarif
+          exit-code: "1"
+
+      - name: Upload Trivy SARIF
+        if: >-
+          always() && (github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@v5.0.1
+        with:
+          fail-on-severity: high
+
+  docker:
+    name: Build and smoke-test Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      OT_PORT: "18080"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: true
+          tags: |
+            openetokenizer:ci
+            openetokenizer:dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Validate docker-compose configuration
+        run: docker compose config --quiet
+
+      - name: Scan Docker image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: openetokenizer:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          limit-severities-for-sarif: true
+          format: sarif
+          output: trivy-image.sarif
+          exit-code: "1"
+
+      - name: Upload Trivy image SARIF
+        if: >-
+          always() && (github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Run container smoke test
+        run: |
+          set -euo pipefail
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker compose logs --no-color || true
+            fi
+            docker compose down -v --remove-orphans || true
+          }
+          trap cleanup EXIT
+
+          docker compose up -d --no-build
+
+          healthy=0
+          for _ in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${OT_PORT}/healthz" -o /tmp/healthz.json; then
+              healthy=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$healthy" -ne 1 ]; then
+            echo "server did not become healthy in time"
+            exit 1
+          fi
+
+          echo "healthz:"
+          cat /tmp/healthz.json
+          grep -q '"status":"ok"' /tmp/healthz.json
+
+          curl -sS "http://127.0.0.1:${OT_PORT}/readyz" -o /tmp/readyz.json || true
+          echo "readyz:"
+          cat /tmp/readyz.json
+          grep -q '"database":"ok"' /tmp/readyz.json
+
+          curl -fsS "http://127.0.0.1:${OT_PORT}/v1/tokenizer/billing/methods" -o /tmp/methods.json
+          echo "billing methods:"
+          cat /tmp/methods.json
+
+          docker compose ps

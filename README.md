@@ -211,6 +211,10 @@ openetokenizer orders list [--account <id>] [--status pending] | show <id>
 openetokenizer orders update <id> --status paid [--provider-ref ref]
 openetokenizer alerts list [--account <id>]
 openetokenizer billing maintenance [--json]
+openetokenizer payments providers [--json]
+openetokenizer payments checkout <order-id> [--provider stripe] [--success-url ...] [--cancel-url ...]
+openetokenizer payments events [--order <id>] [--limit 100] [--json]
+openetokenizer payments health [--json]
 ```
 
 `--config` defaults to `config.yaml` and can be set with the `OT_CONFIG`
@@ -229,11 +233,13 @@ environment variable.
 | `DELETE` | `/v1/tokenizer/models/{id}` | `admin` | Delete a custom model |
 | `GET` | `/v1/tokenizer/billing/methods` | none | Public billing methods and unit names |
 | `GET` | `/v1/tokenizer/plans` | none | Public active subscription plans |
+| `GET` | `/v1/tokenizer/payments/providers` | none | Enabled payment providers for checkout switchers |
+| `POST` | `/v1/tokenizer/payments/webhook/{provider}` | signature | Normalized signed payment events from plugins |
 | `POST` | `/v1/tokenizer/auth/register` | none | Self-register an account (if enabled) |
 | `POST` | `/v1/tokenizer/auth/login` | none | Log in and receive a session token |
-| `GET` | `/v1/tokenizer/account/*` | session | Account profile, billing, ledger, API keys, usage, invoices, orders, alerts, credit lots |
+| `GET/POST` | `/v1/tokenizer/account/*` | session | Account profile, billing, ledger, API keys, usage, invoices, orders, alerts, credit lots, checkout |
 | `GET/POST/PATCH/DELETE` | `/v1/tokenizer/accounts...`, `/v1/tokenizer/account-groups...`, `/v1/tokenizer/plans...`, `/v1/tokenizer/subscriptions...` | `admin` | Manage accounts, groups, credits, plans and subscriptions |
-| `GET/POST/PATCH` | `/v1/tokenizer/invoices...`, `/v1/tokenizer/orders...`, `/v1/tokenizer/alerts`, `/v1/tokenizer/usage`, `/v1/tokenizer/billing/maintenance` | `admin` | Invoices, payment orders, billing alerts, usage reports and maintenance |
+| `GET/POST/PATCH` | `/v1/tokenizer/invoices...`, `/v1/tokenizer/orders...`, `/v1/tokenizer/alerts`, `/v1/tokenizer/usage`, `/v1/tokenizer/billing/maintenance`, `/v1/tokenizer/payments/events`, `/v1/tokenizer/payments/health` | `admin` | Invoices, payment orders and checkouts, payment events/plugin health, billing alerts, usage reports and maintenance |
 | `GET` | `/healthz` | none | Liveness |
 | `GET` | `/readyz` | none | Database and provider readiness |
 
@@ -307,12 +313,32 @@ answer. Streaming clients can request tool events with
 `tool_calls` database table. See [docs/CONFIG.md](docs/CONFIG.md) and
 [docs/API.md](docs/API.md).
 
+## Payments
+
+Payment providers run as out-of-process HTTP plugins configured under
+`payments:` (see [docs/CONFIG.md](docs/CONFIG.md) and
+[docs/PLUGINS.md](docs/PLUGINS.md)). The core creates pending orders, requests a
+checkout URL from the selected plugin and applies signed webhook events:
+`payment.paid` adds credit top-up lots or activates/renews/switches a
+subscription; `failed`/`canceled`/`expired` close the order. Duplicate events
+are ignored via `(provider, event_id)` idempotency.
+
+Two reference plugin binaries are included:
+
+```bash
+go build -o bin/ot-payment-stripe ./cmd/ot-payment-stripe
+go build -o bin/ot-payment-p24 ./cmd/ot-payment-p24
+```
+
+Other providers (PayU, Tpay, PayPal, ...) can be added by implementing the same
+plugin contract without changing the core.
+
 ## Documentation
 
 - [docs/CONFIG.md](docs/CONFIG.md) — configuration reference
 - [docs/API.md](docs/API.md) — HTTP API reference
 - [docs/INTEGRATOR.md](docs/INTEGRATOR.md) — building integrations (curl, Python)
-- [docs/PLUGINS.md](docs/PLUGINS.md) — writing external provider plugins
+- [docs/PLUGINS.md](docs/PLUGINS.md) — writing external provider and payment plugins
 - [docs/ROADMAP.md](docs/ROADMAP.md) — full milestone plan
 
 ## Roadmap
@@ -329,11 +355,12 @@ The detailed plan lives in [docs/ROADMAP.md](docs/ROADMAP.md):
    account groups, free/credits/pay-per-token methods with overrides, exact
    per-token prices, a credit ledger, and database-stored subscription plans
    with token or credit allowances and block/fallback overage.
-5. **Next:** billing follow-ups (invoices, quota reservations) and payment
-   plugins: Stripe and P24 (Przelewy24) first, then PayU, PayPal and
-   others; top-ups and subscription checkout with webhooks.
-6. Web admin panel, optional central hub (hybrid mode), ready-made integrations
-   (Discord bot, game mods, SDKs).
+5. ~~Billing follow-ups and payments~~ — done. Invoices, usage reports/CSV,
+   quota reservations, credit lots and alerts; out-of-process payment plugins
+   with signed webhooks, idempotent fulfillment, Stripe and P24 reference
+   plugins; top-ups and subscription checkouts.
+6. **Next:** web admin panel, optional central hub (hybrid mode), ready-made
+   integrations (Discord bot, game mods, SDKs).
 
 ## License
 

@@ -1,6 +1,6 @@
 module github.com/UNITRONIX/OpenTokenizer
 
-go 1.26.4
+go 1.26.12
 
 require (
 	github.com/jackc/pgx/v5 v5.14.1

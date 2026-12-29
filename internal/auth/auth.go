@@ -23,7 +23,7 @@ const (
 
 	// dummyPasswordHash is a valid bcrypt hash used to keep login timing
 	// similar when the e-mail address is unknown.
-	dummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	dummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy" // #nosec G101 -- fixed dummy bcrypt hash for timing-safe unknown-user logins
 )
 
 var validScopes = map[string]bool{

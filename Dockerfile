@@ -1,4 +1,4 @@
-FROM golang:1.26 AS build
+FROM golang:1.26.12 AS build
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -11,6 +11,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/openetokenizer ./c
 FROM gcr.io/distroless/static-debian12
 
 COPY --from=build /out/openetokenizer /usr/local/bin/openetokenizer
+USER nonroot:nonroot
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/openetokenizer"]
 CMD ["serve", "--config", "/etc/openetokenizer/config.yaml"]

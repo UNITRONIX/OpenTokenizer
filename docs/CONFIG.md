@@ -65,6 +65,11 @@ billing:
     enabled: false
     interval: 60s              # maintenance period (default 60s)
 
+payments:                      # optional payment plugins (see Payments below)
+  enabled: false
+  public_url: https://api.example.com   # builds webhook URLs sent to plugins
+  providers: []                # named external payment plugin endpoints
+
 system_prompt: |               # optional global prompt applied to every model
   Jesteś asystentem API OpenTokenizer.
   Odpowiadaj w języku użytkownika. Dzisiejsza data: {{date}}.
@@ -444,6 +449,55 @@ openetokenizer subscriptions show <account-id>
   `expired` at the end of its period. Cancelling is immediate.
 - Period usage is computed from `usage_events` recorded for the account inside
   the current period window.
+
+## `payments`
+
+Payment plugins (M6) are external HTTP services implementing the contract in
+[PLUGINS.md](PLUGINS.md#payment-plugins). Each configured provider maps to one
+plugin process; the core never talks to Stripe/P24 directly.
+
+```yaml
+payments:
+  enabled: true
+  public_url: https://api.example.com   # base URL used for webhook_url
+  providers:
+    - name: stripe                    # unique name, also used in webhook URLs
+      title: Card payments            # display name (defaults to name)
+      type: external                  # only "external" is supported
+      url: http://127.0.0.1:9100      # plugin base URL
+      api_key: ""                     # optional Bearer token sent to the plugin
+      headers: {}                     # optional extra headers sent to the plugin
+      webhook_secret: "whsec_shared"  # required when enabled; verifies normalized events
+      currency: PLN                   # default checkout currency
+      credits_per_unit: "1"           # top-up credits per 1.00 currency unit
+      enabled: true                   # default true
+```
+
+| Field | Meaning |
+|---|---|
+| `payments.enabled` | master switch; when false no checkouts or webhooks are served (`payments_disabled`) |
+| `payments.public_url` | optional; when set, the core sends `webhook_url = <public_url>/v1/tokenizer/payments/webhook/<provider>` to plugins |
+| `providers[].name` | unique provider name (`[A-Za-z0-9][A-Za-z0-9._-]*`); used as `{provider}` in webhook routes |
+| `providers[].title` | display name shown in `GET /v1/tokenizer/payments/providers` |
+| `providers[].type` | must be `external` |
+| `providers[].url` | plugin base URL (http/https), validated at startup |
+| `providers[].api_key` / `headers` | sent to the plugin on every request; never returned by the API |
+| `providers[].webhook_secret` | shared secret used to verify `X-OpenTokenizer-Signature` on normalized events; required for enabled providers, never returned by the API |
+| `providers[].currency` | default currency for top-up checkouts when the request omits it |
+| `providers[].credits_per_unit` | billing units granted per 1.00 currency unit for top-ups; omitted means the checkout request must send `credits` explicitly |
+| `providers[].enabled` | default true; disabled providers are hidden and cannot be used |
+
+Top-up credit calculation: `credits_micros = round(amount_cents * credits_per_unit_micros / 100)`.
+The computed amount is stored in the order metadata (`credits_micros`) and
+credited when a signed `payment.paid` event arrives. Subscription checkouts
+default `amount_cents`/`currency` to the plan's `price_cents`/`currency`.
+
+Payments are driven by the order state machine from M5b: checkout creates a
+`pending` order, a paid event fulfils it and sets `paid`, failure events set
+`failed`/`canceled`/`expired`. Creating a checkout or receiving an event is
+idempotent per order/event id (`payment_events` table). Provider-specific
+webhook URLs are registered in the provider's dashboard and point to the
+plugin; the plugin forwards normalized events to the core.
 
 ## `providers[]`
 

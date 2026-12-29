@@ -811,6 +811,74 @@ billing:
 	}
 }
 
+func TestLoadPaymentsConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, `
+storage: { driver: sqlite, path: test.db }
+payments:
+  enabled: true
+  public_url: https://api.example.com
+  providers:
+    - name: stripe
+      url: http://127.0.0.1:9100
+      webhook_secret: whsec_secret
+      currency: PLN
+      credits_per_unit: "1.5"
+      api_key: sk_test
+      headers: { X-Extra: "1" }
+    - name: p24
+      url: http://127.0.0.1:9101
+      webhook_secret: whsec_p24
+      enabled: false
+`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.Payments.Enabled || cfg.Payments.PublicURL != "https://api.example.com" || len(cfg.Payments.Providers) != 2 {
+		t.Fatalf("payments = %+v", cfg.Payments)
+	}
+	stripe := cfg.Payments.Providers[0]
+	if stripe.Type != "external" || stripe.Title != "stripe" || !stripe.IsEnabled() ||
+		stripe.CreditRateMicros() != 1_500_000 || stripe.APIKey != "sk_test" || stripe.Headers["X-Extra"] != "1" {
+		t.Errorf("stripe provider = %+v", stripe)
+	}
+	p24 := cfg.Payments.Providers[1]
+	if p24.IsEnabled() || p24.Type != "external" || p24.Title != "p24" {
+		t.Errorf("p24 provider = %+v", p24)
+	}
+
+	invalid := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"bad public url", "payments:\n  public_url: ftp://x\n", "payments.public_url: must be a valid"},
+		{"bad provider url", "payments:\n  providers:\n    - name: p\n      url: not-a-url\n      webhook_secret: s\n", "url must be a valid"},
+		{"missing webhook secret", "payments:\n  providers:\n    - name: p\n      url: http://127.0.0.1:9000\n", "webhook_secret is required"},
+		{"bad type", "payments:\n  providers:\n    - name: p\n      type: stripe\n      url: http://127.0.0.1:9000\n      webhook_secret: s\n", `type must be "external"`},
+		{"duplicate name", "payments:\n  providers:\n    - name: p\n      url: http://127.0.0.1:9000\n      webhook_secret: s\n    - name: p\n      url: http://127.0.0.1:9001\n      webhook_secret: s\n", `duplicate payment provider name "p"`},
+		{"missing name", "payments:\n  providers:\n    - url: http://127.0.0.1:9000\n      webhook_secret: s\n", "name is required"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTempConfig(t, "storage: { driver: sqlite, path: test.db }\n"+tc.extra))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+	// A disabled provider does not need a webhook secret.
+	if _, err := Load(writeTempConfig(t, `
+storage: { driver: sqlite, path: test.db }
+payments:
+  providers:
+    - name: p
+      url: http://127.0.0.1:9000
+      enabled: false
+`)); err != nil {
+		t.Errorf("disabled provider without secret: %v", err)
+	}
+}
+
 func TestLoadInvalidBilling(t *testing.T) {
 	cases := []struct {
 		name    string

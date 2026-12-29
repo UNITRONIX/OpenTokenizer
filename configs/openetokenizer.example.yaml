@@ -80,6 +80,33 @@ storage:
 #   #   openetokenizer groups create --name partners --method pay_per_token \
 #   #     --prompt-price 0.10 --completion-price 0.40
 
+# Optional: payment plugins (M6). Each provider is a separate process
+# implementing the contract in docs/PLUGINS.md (ot-payment-stripe,
+# ot-payment-p24). Secrets are never exposed by the API.
+# payments:
+#   enabled: false
+#   public_url: https://api.example.com   # base URL for webhook_url sent to plugins
+#   providers:
+#     - name: stripe
+#       title: Card payments
+#       type: external
+#       url: http://127.0.0.1:9100
+#       api_key: ""                       # optional Bearer token sent to the plugin
+#       headers: {}
+#       webhook_secret: "change-me"       # shared secret for normalized webhook signatures
+#       currency: PLN
+#       credits_per_unit: "1"             # top-up credits per 1.00 currency unit
+#       enabled: true
+#     - name: p24
+#       title: Przelewy24
+#       type: external
+#       url: http://127.0.0.1:9101
+#       api_key: ""
+#       webhook_secret: "change-me"
+#       currency: PLN
+#       credits_per_unit: "1"
+#       enabled: false
+
 # Optional global system prompt, applied to every model. Per-model prompts add
 # to it; set `inherit_system_prompt: false` on a model to exclude it.
 # Placeholders {{model_id}}, {{display_name}}, {{date}} and {{time}} are

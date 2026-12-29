@@ -14,7 +14,7 @@ prompts and MCP tool servers.
 | M4 — MCP tool servers | Global and per-model MCP servers, tool-calling loop | **Done** |
 | M5a — Accounts, credits & billing core | Accounts, groups, billing methods, credits ledger, plans and subscriptions in PostgreSQL | **Done** |
 | M5b — Billing follow-ups | Invoices, usage history exports, quota reservations, background renewal | **Done** |
-| M6 — Payments | Stripe + P24 plugins (top-ups and subscriptions), then PayU, PayPal and others | Planned |
+| M6 — Payments | Payment plugin contract, signed webhooks, Stripe + P24 reference plugins, automatic top-up and subscription fulfillment | **Done** |
 | M7 — Web panel | Browser UI for operators | Planned |
 | M8 — Central hub | Optional hosted catalog and partner billing (hybrid mode) | Planned |
 | M9 — Integrations | Discord bot, game mods, SDKs | Planned |
@@ -386,18 +386,62 @@ group or by default, and names the billing unit however they want ("Credits",
 - Tests cover SQLite (store/billing/API) and the optional PostgreSQL
   integration test (`OT_TEST_POSTGRES_DSN`).
 
-## M6 — Payments
+## M6 — Payments (done)
 
-- Out-of-process payment plugins (same philosophy as M4 providers):
-  1. **Stripe**
-  2. **P24 / Przelewy24** (BLIK, fast transfers)
-  3. then PayU, Tpay, PayPal and others
-- Plugins support both one-off credit top-ups and recurring subscription
-  checkout; they return a payment/checkout URL and are driven by billing
-  configuration from M5.
-- Webhook endpoint with signature verification, idempotent order state
-  machine, automatic credit top-up or subscription activation/renewal.
-- Payment plugin contract documented in `docs/PLUGINS.md` alongside providers.
+- **Payment providers config**: `payments.enabled`, `payments.public_url` and
+  `payments.providers[]` (`name`, `title`, `type: external`, `url`, `api_key`,
+  `headers`, `webhook_secret`, `currency`, `credits_per_unit`, `enabled`).
+  Secrets are never returned by the API.
+- **Out-of-process plugin contract** (`docs/PLUGINS.md`): each plugin is an
+  HTTP service with `GET /v1/health` and `POST /v1/checkouts`; the core sends
+  the order, amount, metadata, `webhook_url` and `idempotency_key`, and receives
+  `checkout_url` + `provider_ref`.
+- **Checkout flow**: `POST /v1/tokenizer/account/checkout` creates a pending
+  `topup` or `subscription` order and starts a checkout through the selected
+  plugin (`topup`: amount + optional explicit `credits`, otherwise
+  `amount_cents * credits_per_unit / 100`; `subscription`: `plan_id`/`plan_slug`
+  with the plan's price/currency). Admin endpoint
+  `POST /v1/tokenizer/orders/{id}/checkout` starts a checkout for an existing
+  pending order. Plugin failures return `502 payment_provider_error` and mark
+  the order `failed`. Customers poll `GET /v1/tokenizer/account/orders/{id}`.
+- **Normalized signed webhooks**: `POST /v1/tokenizer/payments/webhook/{provider}`
+  accepts `payment.paid|failed|canceled|expired` events signed with
+  `X-OpenTokenizer-Signature: t=<unix>,v1=<hex HMAC-SHA256(webhook_secret,
+  "<unix>." + body)>` (±5 min tolerance, `401 invalid_signature` on failure).
+  Events are stored in `payment_events` with `(provider, event_id)` uniqueness
+  for idempotency (`processed|duplicate|ignored|failed`); audit log at
+  `GET /v1/tokenizer/payments/events`.
+- **Atomic fulfillment**: `payment.paid` for a top-up order adds
+  `metadata.credits_micros` via a credit lot (expiry from
+  `billing.credit_lots.expiry`) in the same transaction as the order/event
+  update; subscription payments activate, renew (same plan extends one period)
+  or switch (cancel old + start new) the subscription. `failed/canceled/expired`
+  close a pending order. Fulfillment never runs twice for a duplicate event.
+- **Reference plugin binaries**:
+  - `cmd/ot-payment-stripe` — Stripe Checkout Sessions (`mode=payment` with
+    inline price data for top-ups, `mode=subscription` when metadata carries
+    `price_id`), `Stripe-Signature` verification, normalized event forwarding.
+  - `cmd/ot-payment-p24` — Przelewy24 transaction register with SHA-384
+    signing, notification verification via `/api/v1/transaction/verify`, `OK`
+    response to P24, normalized event forwarding.
+- **API/CLI**: public `GET /v1/tokenizer/payments/providers`; admin
+  `GET /v1/tokenizer/payments/health`; CLI `payments providers|checkout|
+  events|health`. PayU, Tpay, PayPal and others plug in through the documented
+  contract without core changes.
+
+**Acceptance criteria (met)**
+
+- A fake payment plugin creates a checkout for a top-up and subscription order;
+  a signed `payment.paid` webhook credits the credits lot or activates/renews/
+  switches the subscription; duplicate deliveries change nothing; invalid
+  signatures are rejected; failed/canceled/expired events close pending orders.
+- Stripe and P24 plugin handlers are tested against fake upstream APIs
+  (checkout creation, signature verification, event mapping, forwarding,
+  upstream failure handling).
+- `payments.enabled: false` hides providers and rejects checkouts/webhooks
+  with documented errors.
+- Tests cover SQLite (payment service, plugins, API) and the optional
+  PostgreSQL integration test (`OT_TEST_POSTGRES_DSN`).
 
 ## M7 — Web panel
 

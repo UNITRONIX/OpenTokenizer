@@ -1,10 +1,14 @@
-.PHONY: build test run tidy docker docker-run clean
+.PHONY: build build-plugins test run tidy docker docker-run clean
 
 BINARY := openetokenizer
 CONFIG := configs/openetokenizer.example.yaml
 
 build:
 	go build -o bin/$(BINARY) ./cmd/openetokenizer
+
+build-plugins:
+	go build -o bin/ot-payment-stripe ./cmd/ot-payment-stripe
+	go build -o bin/ot-payment-p24 ./cmd/ot-payment-p24
 
 test:
 	go test ./...

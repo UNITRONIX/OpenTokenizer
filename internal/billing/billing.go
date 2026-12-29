@@ -18,7 +18,7 @@ import (
 const (
 	MethodFree        = "free"
 	MethodCredits     = "credits"
-	MethodPayPerToken = "pay_per_token"
+	MethodPayPerToken = "pay_per_token" // #nosec G101 -- billing method name, not a credential
 )
 
 var (

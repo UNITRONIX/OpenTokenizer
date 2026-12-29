@@ -66,12 +66,16 @@ Account and billing codes:
 | 402 | `billing_error` | `insufficient_credits` | credits method and the available balance does not cover the request estimate |
 | 402 | `billing_error` | `quota_exceeded` | active subscription allowance exhausted with `overage: block` |
 | 402 | `billing_error` | `credit_limit_exceeded` | request would exceed `billing.limits.max_unpaid_balance` |
+| 400 | `invalid_request_error` | `payments_disabled`, `invalid_payment_event` | payments are disabled on the server / webhook body is not a valid normalized event |
+| 401 | `invalid_request_error` | `invalid_signature` | payment webhook signature verification failed |
 | 403 | `permission_error` | `registration_disabled` | self-registration is disabled |
 | 403 | `permission_error` | `account_disabled` | account (or its API key/session) is disabled |
-| 404 | `invalid_request_error` | `account_not_found`, `group_not_found`, `plan_not_found`, `subscription_not_found`, `key_not_found`, `invoice_not_found`, `order_not_found` | resource does not exist |
+| 404 | `invalid_request_error` | `account_not_found`, `group_not_found`, `plan_not_found`, `subscription_not_found`, `key_not_found`, `invoice_not_found`, `order_not_found`, `payment_provider_not_found` | resource does not exist |
 | 409 | `invalid_request_error` | `email_exists`, `group_name_exists`, `plan_slug_exists` | unique value already used |
 | 409 | `invalid_request_error` | `plan_in_use`, `subscription_exists`, `subscription_not_active` | plan has subscriptions / account already has an active subscription / subscription is not active |
 | 409 | `invalid_request_error` | `invoice_exists`, `invalid_order_status` | invoice for this account and period already exists / order is not pending |
+| 502 | `server_error` | `payment_provider_error` | payment plugin could not create a checkout |
+| 500 | `server_error` | `payment_processing_failed` | core could not apply a normalized payment event |
 
 ## Billing on chat requests
 
@@ -487,7 +491,54 @@ A plan object:
   (uses `credit_allowance` / `credit_allowance_micros` in billing units).
 - `overage`: `block` (`402 quota_exceeded` after the allowance) or `fallback`
   (continue with the account billing method).
-- `price_cents` and `currency` are informational for future payment plugins.
+- `price_cents` and `currency` are the default amount and currency of
+  subscription checkout orders.
+
+#### Payments (public)
+
+##### `GET /v1/tokenizer/payments/providers`
+
+No authentication. Lists enabled payment providers so frontends can render a
+payment switcher. Secrets (`api_key`, `headers`, `webhook_secret`, plugin URL)
+are never returned:
+
+```json
+{
+  "object": "list",
+  "payments_enabled": true,
+  "providers": [
+    { "name": "stripe", "title": "Card payments", "currency": "PLN", "credits_per_unit": "1" }
+  ]
+}
+```
+
+When `payments.enabled` is false, `providers` is empty.
+
+##### `POST /v1/tokenizer/payments/webhook/{provider}`
+
+No API key. Webhook endpoint for normalized events delivered by a payment
+plugin. Authentication is the signature header
+`X-OpenTokenizer-Signature: t=<unix>,v1=<hex>` where `v1` is
+`HMAC-SHA256(webhook_secret, "<unix>." + rawBody)`; timestamps within ±5
+minutes are accepted. The event body is documented in
+[PLUGINS.md](PLUGINS.md#normalized-payment-events).
+
+- `200 {"status": "processed", "applied": true, "order_id": 12}` — event
+  applied (order paid / top-up credited / subscription activated or renewed, or
+  order closed as failed/canceled/expired).
+- `200 {"status": "duplicate", "applied": false}` — event id already processed
+  for this provider; nothing changed.
+- `200 {"status": "ignored", "applied": false, "message": "..."}` — unknown or
+  non-pending order, unsupported event type, etc.; recorded for auditing.
+- `401 invalid_signature`, `404 payment_provider_not_found`,
+  `400 invalid_payment_event`, `500 payment_processing_failed` (plugin should
+  return non-2xx to the provider so it retries).
+
+A `payment.paid` event for a `topup` order adds `metadata.credits_micros` to
+the account as a new credit lot (expiry from `billing.credit_lots.expiry`). For
+a `subscription` order it activates a new subscription, extends the current
+period by one period when the active subscription uses the same plan, or
+cancels the active subscription and starts the new plan.
 
 #### `POST /v1/tokenizer/auth/register`
 
@@ -740,6 +791,53 @@ Credit purchase lots of the account:
 `expires_at` is omitted for lots without expiry; `expired` is `true` once the
 expiry passed (remaining credits are written off by maintenance).
 
+#### `POST /v1/tokenizer/account/checkout`
+
+Creates a pending order and starts a payment checkout through an enabled
+payment plugin. Body:
+
+```json
+{
+  "provider": "stripe",
+  "kind": "topup",
+  "amount_cents": 1000,
+  "currency": "PLN",
+  "credits": "10",
+  "success_url": "https://shop.example.com/ok",
+  "cancel_url": "https://shop.example.com/cancel",
+  "metadata": { "cart_id": "abc" }
+}
+```
+
+- `kind: "topup"`: `amount_cents` required; `credits` is the amount in billing
+  units (decimal string). When `credits` is omitted the provider's
+  `credits_per_unit` rate computes it (`amount_cents * rate / 100`). `currency`
+  defaults to `providers[].currency`.
+- `kind: "subscription"`: send `plan_id` or `plan_slug`; `amount_cents` and
+  `currency` default to the plan's `price_cents` and `currency`.
+- `success_url` / `cancel_url` are passed to the plugin; `metadata` is optional
+  and forwarded to the plugin alongside the reserved keys.
+
+Returns `201`:
+
+```json
+{
+  "order": { "id": 12, "kind": "topup", "status": "pending", "amount_cents": 1000, "currency": "PLN", "...": "..." },
+  "checkout_url": "https://checkout.provider.example/session/abc"
+}
+```
+
+Redirect the customer to `checkout_url`; poll the order status at
+`GET /v1/tokenizer/account/orders/{id}`. Errors: `400 payments_disabled`,
+`400 invalid_request`, `404 payment_provider_not_found`,
+`404 plan_not_found`, `502 payment_provider_error` (the order is marked
+`failed` when the plugin cannot start a checkout).
+
+#### `GET /v1/tokenizer/account/orders/{id}`
+
+One order of the logged-in account (another account's order returns
+`404 order_not_found`). Same object shape as the admin order endpoints.
+
 #### `GET /v1/tokenizer/account/keys`
 
 Lists the account's API keys (without the secret): `id`, `name`, `prefix`,
@@ -968,10 +1066,13 @@ auto-renew it becomes `expired` at the end of the period).
 
 #### Orders (admin)
 
-Orders are payment intents prepared for the M6 payment plugins (one-off credit
-top-ups and subscription checkouts). Creating an order does **not** move money
-or change balances yet; status transitions are recorded manually or, later, by
-payment plugins.
+Orders are payment intents for one-off credit top-ups and subscription
+checkouts. Creating an order with `POST /v1/tokenizer/orders` does **not** move
+money or change balances; start a checkout with a payment plugin via
+`POST /v1/tokenizer/orders/{id}/checkout` (or the account endpoint
+`POST /v1/tokenizer/account/checkout`). Paid/failed/canceled/expired
+transitions are then applied automatically by signed webhook events; the manual
+`PATCH` endpoint remains for back-office corrections.
 
 - `POST /v1/tokenizer/orders` — body:
 
@@ -984,7 +1085,8 @@ payment plugins.
   (`plan_id` also accepted; `amount_cents`/`currency` default to the plan's
   `price_cents`/`currency`). Returns `201` with `status: "pending"`. Errors:
   `400 invalid_request`, `404 account_not_found`, `404 plan_not_found`,
-  `400 plan_archived`.
+  `400 plan_archived`. For top-ups paid through a checkout, include
+  `metadata.credits_micros` (or pass `credits` in `account/checkout`).
 - `GET /v1/tokenizer/orders?account_id=&status=` — list orders; `status` is
   `pending`, `paid`, `failed`, `canceled` or `expired`.
 - `GET /v1/tokenizer/orders/{id}` — one order:
@@ -1006,11 +1108,54 @@ payment plugins.
     "completed_at": "2026-12-29T10:00:05Z"
   }
   ```
+- `POST /v1/tokenizer/orders/{id}/checkout` — start a checkout for an existing
+  `pending` order through an enabled payment plugin. Body (all optional):
+  `{"provider": "stripe", "success_url": "...", "cancel_url": "..."}`. `provider`
+  defaults to the order's `provider`; the order must be `pending`. Returns
+  `200 {"order": {...}, "checkout_url": "..."}`. Errors: `400 payments_disabled`,
+  `400 invalid_request`, `404 order_not_found`, `404 payment_provider_not_found`,
+  `409 invalid_order_status`, `502 payment_provider_error`.
 - `PATCH /v1/tokenizer/orders/{id}` — body
   `{"status": "paid", "provider_ref": "pay-123", "metadata": {...}}` (all
   optional). Only `pending` orders can change; an unknown status returns
   `400 invalid_request`, a transition of a completed order returns
-  `409 invalid_order_status`.
+  `409 invalid_order_status`. Patching to `paid` does **not** fulfill top-ups
+  or subscriptions; only payment webhook events do.
+
+#### Payment events and plugin health (admin)
+
+- `GET /v1/tokenizer/payments/events?order_id=&limit=` — audit log of payment
+  webhook events (newest first, default limit 100), optionally filtered by
+  order:
+
+  ```json
+  {
+    "object": "list",
+    "data": [
+      {
+        "id": 1,
+        "provider": "stripe",
+        "event_id": "evt_123",
+        "order_id": 12,
+        "type": "payment.paid",
+        "status": "processed",
+        "message": "",
+        "payload": "{...}",
+        "ts": "2026-12-29T10:00:05Z"
+      }
+    ]
+  }
+  ```
+
+  `status` is `processed`, `duplicate`, `ignored` or `failed`.
+- `GET /v1/tokenizer/payments/health` — checks every enabled payment plugin's
+  `/v1/health`:
+
+  ```json
+  { "status": "ok", "payments_enabled": true, "providers": { "stripe": "ok" } }
+  ```
+
+  `status` is `degraded` when any plugin is unreachable.
 
 #### Billing alerts and maintenance (admin)
 
