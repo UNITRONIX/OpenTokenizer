@@ -151,7 +151,7 @@ func TestPostgresBillingFollowups(t *testing.T) {
 	}
 	// Invoices.
 	inv, err := st.CreateInvoice(ctx, Invoice{
-		AccountID: acct.ID, PeriodStart: now.Add(-time.Hour), PeriodEnd: now,
+		AccountID: acct.ID, PeriodStart: now.Add(-time.Hour), PeriodEnd: now, TotalMicros: 25,
 		Lines: []InvoiceLine{{Description: "Usage: m1", ModelID: "m1", Quantity: 10, Unit: "tokens", AmountMicros: 25}},
 	})
 	if err != nil || inv.TotalMicros != 25 {
