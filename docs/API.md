@@ -63,21 +63,29 @@ Account and billing codes:
 | 400 | `invalid_request_error` | `plan_archived` | cannot subscribe to or switch to an archived plan |
 | 401 | `invalid_request_error` | `invalid_credentials` | wrong e-mail or password |
 | 401 | `invalid_request_error` | `invalid_session` | missing/expired/revoked session token |
-| 402 | `billing_error` | `insufficient_credits` | credits method and balance exhausted on chat |
+| 402 | `billing_error` | `insufficient_credits` | credits method and the available balance does not cover the request estimate |
 | 402 | `billing_error` | `quota_exceeded` | active subscription allowance exhausted with `overage: block` |
+| 402 | `billing_error` | `credit_limit_exceeded` | request would exceed `billing.limits.max_unpaid_balance` |
 | 403 | `permission_error` | `registration_disabled` | self-registration is disabled |
 | 403 | `permission_error` | `account_disabled` | account (or its API key/session) is disabled |
-| 404 | `invalid_request_error` | `account_not_found`, `group_not_found`, `plan_not_found`, `subscription_not_found`, `key_not_found` | resource does not exist |
+| 404 | `invalid_request_error` | `account_not_found`, `group_not_found`, `plan_not_found`, `subscription_not_found`, `key_not_found`, `invoice_not_found`, `order_not_found` | resource does not exist |
 | 409 | `invalid_request_error` | `email_exists`, `group_name_exists`, `plan_slug_exists` | unique value already used |
 | 409 | `invalid_request_error` | `plan_in_use`, `subscription_exists`, `subscription_not_active` | plan has subscriptions / account already has an active subscription / subscription is not active |
+| 409 | `invalid_request_error` | `invoice_exists`, `invalid_order_status` | invoice for this account and period already exists / order is not pending |
 
 ## Billing on chat requests
 
 `POST /v1/chat/completions` is billed for **account-bound API keys without
 the `admin` scope** (unbound keys and `auth.mode: open` are never charged).
 Before calling the engine, OpenTokenizer checks the account's active
-subscription and prepaid balance. If the request is not allowed, it returns
-`402` with type `billing_error`:
+subscription and prepaid balance using a **cost estimate** of the request
+(estimated prompt tokens plus the requested or default maximum output tokens,
+priced with the effective tariff). The estimated amount is reserved while the
+request is in flight so concurrent requests cannot overspend the balance; the
+reservation is released when the request finishes and expires automatically
+after the request timeout plus 30 seconds.
+
+If the request is not allowed, it returns `402` with type `billing_error`:
 
 ```json
 {
@@ -94,7 +102,12 @@ subscription and prepaid balance. If the request is not allowed, it returns
   the plan's `overage` is `block`.
 - `insufficient_credits` — the account uses the `credits` method,
   `allow_negative_balance` is `false`, the model has a non-zero tariff and the
-  balance is at or below zero.
+  available balance (ledger balance minus active reservations) is less than the
+  request estimate (or at or below zero when the estimate is not positive).
+  Passing a smaller `max_tokens` lowers the estimate.
+- `credit_limit_exceeded` — `billing.limits.max_unpaid_balance` is set and the
+  available balance minus the estimate would drop below the allowed negative
+  balance (`pay_per_token`, or `credits` with `allow_negative_balance: true`).
 
 When a request completes, its cost and billing effect are stored atomically in
 the ledger (see [Billing, accounts and plans](#billing-accounts-and-plans)).
@@ -598,8 +611,134 @@ first:
 ```
 
 `kind` is one of `topup`, `refund`, `adjustment`, `usage_charge` (pay-per-token
-metering, no balance change), `usage_consume` (credits deduction) or
-`plan_usage` (covered by a subscription, `note` is the plan slug).
+metering, no balance change), `usage_consume` (credits deduction),
+`plan_usage` (covered by a subscription, `note` is the plan slug) or
+`expiration` (unspent credit lot written off at expiry, negative amount).
+
+Append `?format=csv` to export the same entries as a `text/csv` attachment
+(`billing-history.csv`) instead of JSON.
+
+#### `GET /v1/tokenizer/account/usage`
+
+Richer usage report for the logged-in account. Query parameters:
+
+- `since` — duration (`24h`), `YYYY-MM-DD` or RFC3339 timestamp;
+- `until` — `YYYY-MM-DD` or RFC3339 timestamp (exclusive);
+- `by` — `model` (default) or `day`;
+- `format` — `json` (default) or `csv`.
+
+```json
+{
+  "object": "list",
+  "unit": { "singular": "Credit", "plural": "Credits" },
+  "by": "model",
+  "data": [
+    {
+      "account_id": 1,
+      "model_id": "qwen3-30b",
+      "provider": "local-ollama",
+      "requests": 12,
+      "errors": 0,
+      "prompt_tokens": 900,
+      "completion_tokens": 300,
+      "thinking_tokens": 0,
+      "tool_calls": 0,
+      "cost": "0.00105",
+      "cost_micros": 1050
+    }
+  ],
+  "totals": {
+    "requests": 12, "errors": 0,
+    "prompt_tokens": 900, "completion_tokens": 300, "thinking_tokens": 0, "tool_calls": 0,
+    "cost": "0.00105", "cost_micros": 1050
+  }
+}
+```
+
+With `by=day` rows also carry `day` (`YYYY-MM-DD`) and are ordered by day.
+With `format=csv` the delimiter-separated rows contain the same fields.
+
+#### `GET /v1/tokenizer/account/invoices` and `GET /v1/tokenizer/account/invoices/{id}`
+
+Invoices of the logged-in account (newest last). `{id}` returns one invoice;
+another account's invoice returns `404 invoice_not_found`. Both accept
+`?format=csv`: the list exports `invoices.csv`, a single invoice exports
+`<number>.csv` with its lines (`description, model_id, quantity, unit, amount,
+amount_micros`). An invoice object:
+
+```json
+{
+  "id": 1,
+  "account_id": 1,
+  "number": "INV-1-20261201-20270101",
+  "period_start": "2026-12-01T00:00:00Z",
+  "period_end": "2027-01-01T00:00:00Z",
+  "total": "0.000025",
+  "total_micros": 25,
+  "lines": [
+    { "description": "Usage: qwen3-30b", "model_id": "qwen3-30b", "quantity": 18, "unit": "tokens", "amount": "0.000025", "amount_micros": 25 },
+    { "description": "Credit top-ups", "unit": "credits", "amount": "5", "amount_micros": 5000000 }
+  ],
+  "status": "issued",
+  "created_at": "2026-12-29T10:00:00Z"
+}
+```
+
+`total_micros` sums the usage lines; top-up lines are informational.
+
+#### `GET /v1/tokenizer/account/orders`
+
+Payment orders of the account, newest last. Optional `status` filter
+(`pending`, `paid`, `failed`, `canceled`, `expired`). See
+[Orders](#orders-admin) for the object shape.
+
+#### `GET /v1/tokenizer/account/alerts`
+
+Active billing alerts of the account (`low_balance`,
+`subscription_usage`):
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": 1,
+      "account_id": 1,
+      "kind": "low_balance",
+      "message": "balance 0.5 Credits is at or below the low-balance threshold of 5 Credits",
+      "ts": "2026-12-29T10:00:00Z"
+    }
+  ]
+}
+```
+
+#### `GET /v1/tokenizer/account/credit-lots`
+
+Credit purchase lots of the account:
+
+```json
+{
+  "object": "list",
+  "unit": { "singular": "Credit", "plural": "Credits" },
+  "data": [
+    {
+      "id": 1,
+      "account_id": 1,
+      "amount": "5",
+      "amount_micros": 5000000,
+      "remaining": "5",
+      "remaining_micros": 5000000,
+      "expires_at": "2027-01-28T10:00:00Z",
+      "expired": false,
+      "note": "promo",
+      "created_at": "2026-12-29T10:00:00Z"
+    }
+  ]
+}
+```
+
+`expires_at` is omitted for lots without expiry; `expired` is `true` once the
+expiry passed (remaining credits are written off by maintenance).
 
 #### `GET /v1/tokenizer/account/keys`
 
@@ -703,19 +842,32 @@ return `409 group_name_exists`.
 
   `kind`: `topup` or `refund` (amount must be > 0) or `adjustment` (signed,
   non-zero; negative amounts allowed). `amount` is a decimal string in billing
-  units with at most 6 fractional digits. Returns `201`:
+  units with at most 6 fractional digits. Top-ups record a credit lot whose
+  expiry comes from `billing.credit_lots.expiry`; override it per request with
+  `"expires_in": "720h"` or `"expires_at": "2027-01-01T00:00:00Z"` (must be in
+  the future). Returns `201`:
 
   ```json
   {
     "entry": { "id": 3, "kind": "topup", "amount": "10", "balance": "10", "...": "..." },
     "balance": "10",
-    "balance_micros": 10000000
+    "balance_micros": 10000000,
+    "expires_at": "2027-01-28T10:00:00Z"
   }
   ```
 
+  `expires_at` is an empty string when the lot never expires.
   Errors: `400 invalid_amount`, `400 invalid_request`, `404 account_not_found`.
 - `GET /v1/tokenizer/accounts/{id}/ledger` — same shape as the account ledger
-  (`limit`, `before` query parameters supported), including `account_id`.
+  (`limit`, `before`, `format=csv` query parameters supported), including
+  `account_id`.
+- `GET /v1/tokenizer/accounts/{id}/usage` — usage report of one account
+  (`since`, `until`, `by`, `format=csv`); same shape as the account usage
+  endpoint.
+- `GET /v1/tokenizer/usage?account_id=` — usage report across accounts
+  (`account_id` optional; same query parameters and shape). Rows include
+  `account_id`; ordering puts day (when `by=day`), model and provider first.
+- `GET /v1/tokenizer/accounts/{id}/credit-lots` — credit lots of one account.
 - `GET /v1/tokenizer/accounts/{id}/keys` — account's API keys.
 - `POST /v1/tokenizer/accounts/{id}/keys` — body `{"name": "...", "scopes": [...]}`
   (`scopes` defaults to `["chat", "models:read"]`, any valid scopes accepted).
@@ -795,6 +947,92 @@ auto-renew it becomes `expired` at the end of the period).
 - `DELETE /v1/tokenizer/subscriptions/{id}` — cancels the active subscription
   immediately and returns `204`; `409 subscription_not_active` when it is not
   active.
+
+#### Invoices (admin)
+
+- `POST /v1/tokenizer/invoices` — generate an invoice from recorded usage and
+  top-ups for a period. Body:
+
+  ```json
+  { "account_id": 1, "period": "2026-12" }
+  ```
+
+  or `{"account_id": 1, "period_start": "2026-12-01", "period_end": "2027-01-01"}`
+  (`YYYY-MM-DD` or RFC3339; end is exclusive). The invoice number is
+  `INV-<account>-<start>-<end>`. Returns `201` with the invoice object;
+  generating the same account and period again returns `409 invoice_exists`.
+- `GET /v1/tokenizer/invoices?account_id=&format=csv` — list invoices (all
+  accounts when `account_id` is omitted); `format=csv` exports `invoices.csv`.
+- `GET /v1/tokenizer/invoices/{id}` — one invoice; `?format=csv` exports its
+  lines.
+
+#### Orders (admin)
+
+Orders are payment intents prepared for the M6 payment plugins (one-off credit
+top-ups and subscription checkouts). Creating an order does **not** move money
+or change balances yet; status transitions are recorded manually or, later, by
+payment plugins.
+
+- `POST /v1/tokenizer/orders` — body:
+
+  ```json
+  { "account_id": 1, "kind": "topup", "amount_cents": 1000, "currency": "PLN", "provider": "stub", "metadata": {} }
+  ```
+
+  or for a plan checkout:
+  `{"account_id": 1, "kind": "subscription", "plan_slug": "pro"}`
+  (`plan_id` also accepted; `amount_cents`/`currency` default to the plan's
+  `price_cents`/`currency`). Returns `201` with `status: "pending"`. Errors:
+  `400 invalid_request`, `404 account_not_found`, `404 plan_not_found`,
+  `400 plan_archived`.
+- `GET /v1/tokenizer/orders?account_id=&status=` — list orders; `status` is
+  `pending`, `paid`, `failed`, `canceled` or `expired`.
+- `GET /v1/tokenizer/orders/{id}` — one order:
+
+  ```json
+  {
+    "id": 1,
+    "account_id": 1,
+    "kind": "subscription",
+    "plan_id": 2,
+    "amount_cents": 1999,
+    "currency": "PLN",
+    "status": "pending",
+    "provider": "stub",
+    "provider_ref": "pay-123",
+    "metadata": { "checkout": "c1" },
+    "created_at": "2026-12-29T10:00:00Z",
+    "updated_at": "2026-12-29T10:00:05Z",
+    "completed_at": "2026-12-29T10:00:05Z"
+  }
+  ```
+- `PATCH /v1/tokenizer/orders/{id}` — body
+  `{"status": "paid", "provider_ref": "pay-123", "metadata": {...}}` (all
+  optional). Only `pending` orders can change; an unknown status returns
+  `400 invalid_request`, a transition of a completed order returns
+  `409 invalid_order_status`.
+
+#### Billing alerts and maintenance (admin)
+
+- `GET /v1/tokenizer/alerts?account_id=` — list active billing alerts.
+- `POST /v1/tokenizer/billing/maintenance` — run one maintenance pass now
+  (subscription renewal/expiry, credit lot expiry, alert evaluation) and return
+  its summary:
+
+  ```json
+  {
+    "subscriptions_refreshed": 0,
+    "subscriptions_expired": 0,
+    "lots_expired": 0,
+    "expired_micros": 0,
+    "expired": "0",
+    "alerts_created": 1,
+    "alerts_cleared": 0
+  }
+  ```
+
+  The pass is idempotent; `serve` also runs it periodically when
+  `billing.worker.enabled` is true.
 
 ## `GET /healthz`
 

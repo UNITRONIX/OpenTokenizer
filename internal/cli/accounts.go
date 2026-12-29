@@ -150,6 +150,7 @@ func newAccountsCmd() *cobra.Command {
 		newAccountsTopupCmd(),
 		newAccountsAdjustCmd(),
 		newAccountsLedgerCmd(),
+		newAccountsLotsCmd(),
 	)
 	return cmd
 }
@@ -432,18 +433,70 @@ func newAccountsTopupCmd() *cobra.Command {
 			defer a.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			entry, err := a.Store.AdjustCredits(ctx, id, int64(amount), "topup", note, "cli")
+			engine := billing.New(a.Cfg, a.Store, a.Logger)
+			entry, err := engine.Topup(ctx, id, int64(amount), note, "cli")
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Credited %s %s to account %d; balance: %s %s\n",
-				config.Price(entry.AmountMicros).String(), unitPlural(a.Cfg), id,
-				config.Price(entry.BalanceAfterMicros).String(), unitPlural(a.Cfg))
+			if exp := engine.ResolveTopupExpiry(entry.TS); exp != nil {
+				fmt.Printf("Credited %s %s to account %d; balance: %s %s; lot expires: %s\n",
+					config.Price(entry.AmountMicros).String(), unitPlural(a.Cfg), id,
+					config.Price(entry.BalanceAfterMicros).String(), unitPlural(a.Cfg),
+					exp.Local().Format(time.RFC3339))
+			} else {
+				fmt.Printf("Credited %s %s to account %d; balance: %s %s\n",
+					config.Price(entry.AmountMicros).String(), unitPlural(a.Cfg), id,
+					config.Price(entry.BalanceAfterMicros).String(), unitPlural(a.Cfg))
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&note, "note", "", "ledger note")
 	return cmd
+}
+
+func newAccountsLotsCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "lots <id>",
+		Short: "List an account's credit purchase lots",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := parseIDArg(args[0], "account")
+			if err != nil {
+				return err
+			}
+			a, err := openApp(cmd)
+			if err != nil {
+				return err
+			}
+			defer a.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := a.Store.GetAccount(ctx, id); err != nil {
+				return err
+			}
+			lots, err := a.Store.ListCreditLots(ctx, id)
+			if err != nil {
+				return err
+			}
+			if len(lots) == 0 {
+				fmt.Println("No credit lots recorded.")
+				return nil
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tAMOUNT\tREMAINING\tEXPIRES\tNOTE\tCREATED")
+			for _, l := range lots {
+				expires := "never"
+				if l.ExpiresAt != nil {
+					expires = l.ExpiresAt.Local().Format(time.RFC3339)
+				}
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
+					l.ID, config.Price(l.AmountMicros).String(), config.Price(l.RemainingMicros).String(),
+					expires, l.Note, l.CreatedAt.Local().Format(time.RFC3339))
+			}
+			return tw.Flush()
+		},
+	}
 }
 
 func newAccountsAdjustCmd() *cobra.Command {

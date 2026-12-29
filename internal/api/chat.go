@@ -133,6 +133,36 @@ func toChatToolCall(tc provider.ToolCall) chatToolCall {
 	return out
 }
 
+func estimateChatTokens(req *chatCompletionRequest, modelCfg config.ModelConfig) billing.Estimate {
+	prompt := 0
+	for _, m := range req.Messages {
+		prompt += 4 + (len(m.Content)+len(m.Name)+len(m.ToolCallID))/4
+		for _, tc := range m.ToolCalls {
+			prompt += 4 + (len(tc.Function.Name)+len(tc.Function.Arguments))/4
+		}
+	}
+	for _, t := range req.Tools {
+		prompt += 8 + (len(t.Function.Name)+len(t.Function.Description)+len(t.Function.Parameters))/4
+	}
+	if prompt < 1 {
+		prompt = 1
+	}
+	completion := 0
+	if req.MaxCompletionTokens != nil {
+		completion = *req.MaxCompletionTokens
+	} else if req.MaxTokens != nil {
+		completion = *req.MaxTokens
+	} else if modelCfg.Generation != nil && modelCfg.Generation.MaxTokens != nil {
+		completion = *modelCfg.Generation.MaxTokens
+	} else {
+		completion = modelCfg.MaxOutputTokens
+	}
+	if completion < 0 {
+		completion = 0
+	}
+	return billing.Estimate{PromptTokens: prompt, CompletionTokens: completion}
+}
+
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, key *store.APIKey) {
 	var req chatCompletionRequest
 	body := http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
@@ -179,7 +209,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		return
 	}
 
-	if err := s.billing.Precheck(r.Context(), key, modelCfg); err != nil {
+	reservation, err := s.billing.PrecheckAndReserve(r.Context(), key, modelCfg, estimateChatTokens(&req, modelCfg))
+	if err != nil {
 		switch {
 		case errors.Is(err, billing.ErrInsufficientCredits):
 			writeAPIError(w, http.StatusPaymentRequired, "billing_error", "insufficient_credits",
@@ -187,6 +218,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		case errors.Is(err, billing.ErrQuotaExceeded):
 			writeAPIError(w, http.StatusPaymentRequired, "billing_error", "quota_exceeded",
 				"the active subscription quota for the current period is exhausted")
+		case errors.Is(err, billing.ErrCreditLimitExceeded):
+			writeAPIError(w, http.StatusPaymentRequired, "billing_error", "credit_limit_exceeded",
+				"the account reached the unpaid balance limit; settle the balance to continue")
 		default:
 			s.logger.Error("billing precheck failed", "model", modelCfg.ID, "err", err)
 			writeAPIError(w, http.StatusInternalServerError, "server_error", "internal_error",
@@ -194,6 +228,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		}
 		return
 	}
+	defer reservation.Release()
 
 	extra := map[string]any{}
 	options := map[string]any{}

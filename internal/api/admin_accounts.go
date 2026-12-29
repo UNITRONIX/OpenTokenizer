@@ -436,9 +436,11 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request, _ *
 // --- credits / ledger / keys (admin) ---
 
 type creditsAdjustRequest struct {
-	Kind   string `json:"kind"`
-	Amount string `json:"amount"`
-	Note   string `json:"note"`
+	Kind      string `json:"kind"`
+	Amount    string `json:"amount"`
+	Note      string `json:"note"`
+	ExpiresAt string `json:"expires_at"`
+	ExpiresIn string `json:"expires_in"`
 }
 
 func parseSignedAmount(raw string) (int64, error) {
@@ -497,7 +499,47 @@ func (s *Server) handleAdjustCredits(w http.ResponseWriter, r *http.Request, _ *
 		s.writeStoreError(w, err)
 		return
 	}
-	entry, err := s.store.AdjustCredits(ctx, id, amount, req.Kind, strings.TrimSpace(req.Note), "admin")
+	var entry store.LedgerEntry
+	if req.Kind == "topup" {
+		now := time.Now().UTC()
+		expiresAt := s.billing.ResolveTopupExpiry(now)
+		if raw := strings.TrimSpace(req.ExpiresAt); raw != "" {
+			t, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request",
+					"expires_at must be an RFC3339 timestamp")
+				return
+			}
+			if !t.After(now) {
+				writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request",
+					"expires_at must be in the future")
+				return
+			}
+			expiresAt = &t
+		} else if raw := strings.TrimSpace(req.ExpiresIn); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				writeAPIError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request",
+					"expires_in must be a positive duration such as 720h")
+				return
+			}
+			t := now.Add(d)
+			expiresAt = &t
+		}
+		entry, err = s.billing.TopupWithExpiry(ctx, id, amount, expiresAt, strings.TrimSpace(req.Note), "admin")
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"entry":          ledgerJSON(entry),
+			"balance":        config.Price(entry.BalanceAfterMicros).String(),
+			"balance_micros": entry.BalanceAfterMicros,
+			"expires_at":     formatAPITimePtr(expiresAt),
+		})
+		return
+	}
+	entry, err = s.store.AdjustCredits(ctx, id, amount, req.Kind, strings.TrimSpace(req.Note), "admin")
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -507,6 +549,13 @@ func (s *Server) handleAdjustCredits(w http.ResponseWriter, r *http.Request, _ *
 		"balance":        config.Price(entry.BalanceAfterMicros).String(),
 		"balance_micros": entry.BalanceAfterMicros,
 	})
+}
+
+func formatAPITimePtr(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return formatAPITime(*t)
 }
 
 func (s *Server) handleAdminLedger(w http.ResponseWriter, r *http.Request, _ *store.APIKey) {
@@ -523,6 +572,10 @@ func (s *Server) handleAdminLedger(w http.ResponseWriter, r *http.Request, _ *st
 	entries, err := s.store.ListLedger(r.Context(), id, limit, before)
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	if wantsCSV(r) {
+		writeLedgerCSV(w, entries)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

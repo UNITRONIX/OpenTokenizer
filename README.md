@@ -192,16 +192,25 @@ openetokenizer keys create --name discord-bot [--scopes chat,models:read] [--acc
 openetokenizer keys list
 openetokenizer keys revoke <id>
 openetokenizer usage summary [--since 24h]
+openetokenizer usage report [--by model|day] [--since 24h] [--format table|csv] [--account <id>]
 openetokenizer mcp list [--json]
 openetokenizer accounts create --email user@example.com --password '...' [--group 1]
 openetokenizer accounts list | show <id> | update <id> | disable <id> | enable <id>
-openetokenizer accounts topup <id> <amount> | adjust <id> <signed-amount> | ledger <id>
+openetokenizer accounts topup <id> <amount> | adjust <id> <signed-amount> | ledger <id> | lots <id>
 openetokenizer groups create --name partners [--method pay_per_token --prompt-price 0.10]
 openetokenizer groups list | update <id> | delete <id>
 openetokenizer plans create --slug starter --name "Starter" --period monthly --basis tokens --token-quota 1000000
 openetokenizer plans list | update <id> | archive <id> | delete <id>
 openetokenizer subscriptions assign <account-id> <plan-slug> [--auto-renew]
 openetokenizer subscriptions list | show <account-id> | cancel <id>
+openetokenizer invoices create <account-id> --period 2026-12
+openetokenizer invoices list [--account <id>] [--format csv] | show <id> [--format csv]
+openetokenizer orders create --account <id> --kind topup --amount-cents 1000 [--currency PLN]
+openetokenizer orders create --account <id> --kind subscription --plan pro
+openetokenizer orders list [--account <id>] [--status pending] | show <id>
+openetokenizer orders update <id> --status paid [--provider-ref ref]
+openetokenizer alerts list [--account <id>]
+openetokenizer billing maintenance [--json]
 ```
 
 `--config` defaults to `config.yaml` and can be set with the `OT_CONFIG`
@@ -222,8 +231,9 @@ environment variable.
 | `GET` | `/v1/tokenizer/plans` | none | Public active subscription plans |
 | `POST` | `/v1/tokenizer/auth/register` | none | Self-register an account (if enabled) |
 | `POST` | `/v1/tokenizer/auth/login` | none | Log in and receive a session token |
-| `GET` | `/v1/tokenizer/account/*` | session | Account profile, billing, ledger, API keys |
+| `GET` | `/v1/tokenizer/account/*` | session | Account profile, billing, ledger, API keys, usage, invoices, orders, alerts, credit lots |
 | `GET/POST/PATCH/DELETE` | `/v1/tokenizer/accounts...`, `/v1/tokenizer/account-groups...`, `/v1/tokenizer/plans...`, `/v1/tokenizer/subscriptions...` | `admin` | Manage accounts, groups, credits, plans and subscriptions |
+| `GET/POST/PATCH` | `/v1/tokenizer/invoices...`, `/v1/tokenizer/orders...`, `/v1/tokenizer/alerts`, `/v1/tokenizer/usage`, `/v1/tokenizer/billing/maintenance` | `admin` | Invoices, payment orders, billing alerts, usage reports and maintenance |
 | `GET` | `/healthz` | none | Liveness |
 | `GET` | `/readyz` | none | Database and provider readiness |
 

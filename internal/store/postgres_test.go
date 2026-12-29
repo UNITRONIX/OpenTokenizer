@@ -103,3 +103,78 @@ func TestPostgresAccountsAndConcurrentCharges(t *testing.T) {
 		t.Fatalf("RefreshSubscription = %+v, %v", refreshed, err)
 	}
 }
+
+func TestPostgresBillingFollowups(t *testing.T) {
+	ctx := context.Background()
+	st := openPostgresTestStore(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	acct, err := st.CreateAccount(ctx, "pg-fu-"+suffix+"@example.com", "hash", "PG", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	exp := now.Add(time.Hour)
+	if _, err := st.TopupCredits(ctx, acct.ID, 5_000_000, &exp, "pg", "test"); err != nil {
+		t.Fatal(err)
+	}
+	lots, err := st.ListCreditLots(ctx, acct.ID)
+	if err != nil || len(lots) != 1 || lots[0].ExpiresAt == nil {
+		t.Fatalf("lots = %+v, %v", lots, err)
+	}
+	// Reservations.
+	resID, err := st.ReserveCredits(ctx, acct.ID, 1_000_000, now, time.Minute)
+	if err != nil || resID == 0 {
+		t.Fatalf("reserve = %d, %v", resID, err)
+	}
+	_, reserved, err := st.AvailableCredit(ctx, acct.ID, now)
+	if err != nil || reserved != 1_000_000 {
+		t.Fatalf("reserved = %d, %v", reserved, err)
+	}
+	if err := st.ReleaseReservation(ctx, resID); err != nil {
+		t.Fatal(err)
+	}
+	// Expiry write-off.
+	n, amount, err := st.ExpireCreditLots(ctx, exp.Add(time.Minute))
+	if err != nil || n != 1 || amount != 5_000_000 {
+		t.Fatalf("expire lots = %d, %d, %v", n, amount, err)
+	}
+	// Orders.
+	order, err := st.CreateOrder(ctx, Order{AccountID: acct.ID, Kind: "topup", AmountCents: 500, Currency: "PLN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paid, err := st.UpdateOrder(ctx, order.ID, "paid", "ref-1", ""); err != nil || paid.Status != "paid" {
+		t.Fatalf("update order = %+v, %v", paid, err)
+	}
+	if _, err := st.UpdateOrder(ctx, order.ID, "canceled", "", ""); !errors.Is(err, ErrInvalidOrderStatus) {
+		t.Errorf("re-transition err = %v, want ErrInvalidOrderStatus", err)
+	}
+	// Invoices.
+	inv, err := st.CreateInvoice(ctx, Invoice{
+		AccountID: acct.ID, PeriodStart: now.Add(-time.Hour), PeriodEnd: now,
+		Lines: []InvoiceLine{{Description: "Usage: m1", ModelID: "m1", Quantity: 10, Unit: "tokens", AmountMicros: 25}},
+	})
+	if err != nil || inv.TotalMicros != 25 {
+		t.Fatalf("invoice = %+v, %v", inv, err)
+	}
+	if _, err := st.CreateInvoice(ctx, Invoice{AccountID: acct.ID, PeriodStart: now.Add(-time.Hour), PeriodEnd: now}); !errors.Is(err, ErrInvoiceExists) {
+		t.Errorf("duplicate invoice err = %v", err)
+	}
+	// Alerts dedupe.
+	created, err := st.CreateAlertIfAbsent(ctx, acct.ID, "low_balance", "low", "", now)
+	if err != nil || !created {
+		t.Fatalf("alert = %v, %v", created, err)
+	}
+	created, err = st.CreateAlertIfAbsent(ctx, acct.ID, "low_balance", "low", "", now)
+	if err != nil || created {
+		t.Fatalf("duplicate alert = %v, %v", created, err)
+	}
+	// Usage report with day grouping.
+	if err := st.RecordUsage(ctx, UsageEvent{TS: now, AccountID: acct.ID, ModelID: "m1", Provider: "p", PromptTokens: 10, Status: "ok", CostMicros: 25}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.UsageReport(ctx, UsageFilter{AccountID: acct.ID, ByDay: true})
+	if err != nil || len(rows) != 1 || rows[0].Day != now.Format("2006-01-02") || rows[0].CostMicros != 25 {
+		t.Fatalf("usage report = %+v, %v", rows, err)
+	}
+}

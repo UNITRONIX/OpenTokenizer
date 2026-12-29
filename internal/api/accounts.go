@@ -145,6 +145,18 @@ func (s *Server) writeStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrSubscriptionExists):
 		writeAPIError(w, http.StatusConflict, "invalid_request_error", "subscription_exists",
 			"the account already has an active subscription")
+	case errors.Is(err, store.ErrInvoiceExists):
+		writeAPIError(w, http.StatusConflict, "invalid_request_error", "invoice_exists",
+			"an invoice for this account and period already exists")
+	case errors.Is(err, store.ErrInvoiceNotFound):
+		writeAPIError(w, http.StatusNotFound, "invalid_request_error", "invoice_not_found",
+			"invoice not found")
+	case errors.Is(err, store.ErrOrderNotFound):
+		writeAPIError(w, http.StatusNotFound, "invalid_request_error", "order_not_found",
+			"order not found")
+	case errors.Is(err, store.ErrInvalidOrderStatus):
+		writeAPIError(w, http.StatusConflict, "invalid_request_error", "invalid_order_status",
+			"order status transition is not allowed; only pending orders can change")
 	default:
 		s.logger.Error("store operation failed", "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "server_error", "internal_error",
@@ -690,6 +702,10 @@ func (s *Server) handleAccountLedger(w http.ResponseWriter, r *http.Request, _ *
 	if err != nil {
 		s.logger.Error("list ledger failed", "err", err)
 		writeAPIError(w, http.StatusInternalServerError, "server_error", "internal_error", "could not load the ledger")
+		return
+	}
+	if wantsCSV(r) {
+		writeLedgerCSV(w, entries)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

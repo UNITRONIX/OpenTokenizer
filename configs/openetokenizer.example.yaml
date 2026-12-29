@@ -64,6 +64,17 @@ storage:
 #   default_prices:               # per 1M tokens, in billing units
 #     prompt: "0.15"
 #     completion: "0.6"
+#   credit_lots:
+#     expiry: 0                   # purchased credit lifetime, e.g. 720h; 0 = never expires
+#   limits:
+#     max_unpaid_balance: 0       # max negative balance for postpaid usage; 0 = unlimited
+#   alerts:
+#     enabled: false
+#     low_balance: 0              # alert when balance <= this amount (billing units)
+#     subscription_usage_percent: 80
+#   worker:
+#     enabled: false              # background maintenance in `serve`
+#     interval: 60s
 #   # Per-group/account overrides (billing_method, allow_negative_balance,
 #   # pricing, pricing.models.<id>) are stored in the database, e.g.:
 #   #   openetokenizer groups create --name partners --method pay_per_token \

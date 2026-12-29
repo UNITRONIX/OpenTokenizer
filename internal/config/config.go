@@ -27,6 +27,9 @@ const (
 	DefaultBcryptCost          = 10
 	DefaultBillingUnitSingular = "Credit"
 	DefaultBillingMethod       = "free"
+	DefaultBillingWorkerEvery  = time.Minute
+	DefaultAlertUsagePercent   = 80
+	DefaultReservationTTL      = 2 * time.Minute
 	PriceScale                 = 1_000_000
 	MaxPriceUnits              = 1_000_000
 	MaxPriceMicros             = MaxPriceUnits * PriceScale
@@ -239,6 +242,42 @@ type BillingConfig struct {
 	Registration  BillingRegistrationConfig `yaml:"registration" json:"registration"`
 	Methods       map[string]MethodConfig   `yaml:"methods" json:"methods"`
 	DefaultPrices PriceConfig               `yaml:"default_prices" json:"default_prices"`
+	CreditLots    CreditLotsConfig          `yaml:"credit_lots" json:"credit_lots"`
+	Limits        BillingLimitsConfig       `yaml:"limits" json:"limits"`
+	Alerts        BillingAlertsConfig       `yaml:"alerts" json:"alerts"`
+	Worker        BillingWorkerConfig       `yaml:"worker" json:"worker"`
+}
+
+// CreditLotsConfig controls how long topped-up credits stay usable. A zero
+// expiry means purchased credits never expire.
+type CreditLotsConfig struct {
+	Expiry Duration `yaml:"expiry" json:"expiry"`
+}
+
+// BillingLimitsConfig caps how far an account balance may go negative for
+// postpaid usage (pay_per_token, or credits with allow_negative_balance).
+type BillingLimitsConfig struct {
+	MaxUnpaidBalance *Price `yaml:"max_unpaid_balance" json:"max_unpaid_balance,omitempty"`
+}
+
+func (l BillingLimitsConfig) MaxUnpaidMicros() int64 {
+	if l.MaxUnpaidBalance == nil {
+		return 0
+	}
+	return int64(*l.MaxUnpaidBalance)
+}
+
+type BillingAlertsConfig struct {
+	Enabled                  bool   `yaml:"enabled" json:"enabled"`
+	LowBalance               *Price `yaml:"low_balance" json:"low_balance,omitempty"`
+	SubscriptionUsagePercent int    `yaml:"subscription_usage_percent" json:"subscription_usage_percent"`
+}
+
+// BillingWorkerConfig runs periodic maintenance (subscription renewal/expiry,
+// credit lot expiration and alert evaluation) in the serve process.
+type BillingWorkerConfig struct {
+	Enabled  bool     `yaml:"enabled" json:"enabled"`
+	Interval Duration `yaml:"interval" json:"interval"`
 }
 
 type MCPServerConfig struct {
@@ -458,6 +497,12 @@ func (c *Config) applyAccountAndBillingDefaults() {
 	}
 	if c.Billing.DefaultMethod == "" {
 		c.Billing.DefaultMethod = DefaultBillingMethod
+	}
+	if c.Billing.Worker.Interval.Duration == 0 {
+		c.Billing.Worker.Interval.Duration = DefaultBillingWorkerEvery
+	}
+	if c.Billing.Alerts.Enabled && c.Billing.Alerts.SubscriptionUsagePercent == 0 {
+		c.Billing.Alerts.SubscriptionUsagePercent = DefaultAlertUsagePercent
 	}
 	if c.Billing.Methods == nil {
 		c.Billing.Methods = map[string]MethodConfig{}
@@ -908,6 +953,18 @@ func (c *Config) Validate() error {
 		if !choice {
 			add("billing.registration.allow_method_choice: requires at least one enabled method with self_service: true")
 		}
+	}
+	if c.Billing.CreditLots.Expiry.Duration < 0 {
+		add("billing.credit_lots.expiry: must not be negative")
+	}
+	if c.Billing.Limits.MaxUnpaidBalance != nil && *c.Billing.Limits.MaxUnpaidBalance < 0 {
+		add("billing.limits.max_unpaid_balance: must not be negative")
+	}
+	if p := c.Billing.Alerts.SubscriptionUsagePercent; p < 0 || p > 100 {
+		add("billing.alerts.subscription_usage_percent: must be between 0 and 100, got %d", p)
+	}
+	if c.Billing.Worker.Interval.Duration < 0 {
+		add("billing.worker.interval: must not be negative")
 	}
 	if c.MaxToolIterations < 0 {
 		add("max_tool_iterations: must not be negative")

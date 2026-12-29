@@ -53,6 +53,17 @@ billing:
   default_prices:              # optional fallback prices per 1M tokens (in billing units)
     prompt: "0"
     completion: "0"
+  credit_lots:                 # optional lifetime of purchased credits
+    expiry: 0                  # e.g. 720h; 0 or omitted = credits never expire
+  limits:                      # optional postpaid guardrails
+    max_unpaid_balance: 0      # max negative balance for postpaid/overdraft (0 = unlimited)
+  alerts:                      # optional billing alerts (recorded and logged)
+    enabled: false
+    low_balance: 0             # alert when balance <= this amount
+    subscription_usage_percent: 80  # alert at this % of the period allowance (default 80)
+  worker:                      # optional background maintenance in `serve`
+    enabled: false
+    interval: 60s              # maintenance period (default 60s)
 
 system_prompt: |               # optional global prompt applied to every model
   Jesteś asystentem API OpenTokenizer.
@@ -335,8 +346,69 @@ For each billable request:
    touching the balance.
 
 Ledger `kind` values: `topup`, `refund`, `adjustment`, `usage_charge`,
-`usage_consume`, `plan_usage`. Every entry stores the cost, token counts and
-the resulting balance (`balance_after_micros`).
+`usage_consume`, `plan_usage`, `expiration`. Every entry stores the cost, token
+counts and the resulting balance (`balance_after_micros`).
+
+### Pre-request estimate, reservations and unpaid limit
+
+Before calling the engine, requests are checked against the account's method
+using a **cost estimate** derived from the request: prompt tokens are estimated
+from message and tool text (about 4 characters per token plus per-message
+overhead), output tokens from the requested `max_tokens` /
+`max_completion_tokens` or, when omitted, the model's
+`generation.max_tokens`/`max_output_tokens`. The estimate is priced with the
+effective tariff (prompt at the prompt price, output at the higher of the
+completion and thinking prices). Tiny estimates are rounded to whole micro-units.
+
+- `billing.methods.credits` with `allow_negative_balance: false`: the
+  **available** balance (ledger balance minus active reservations) must cover
+  the estimate, otherwise the request fails with `402 insufficient_credits`.
+  A positive balance that is too small for the request is rejected before the
+  provider is called.
+- While the request is in flight, the estimate is reserved in the database
+  (`credit_reservations`), so concurrent requests cannot overspend the balance.
+  Reservations expire automatically (request timeout + 30s, at least 1 minute)
+  and are released when the request finishes.
+- `billing.limits.max_unpaid_balance` (in billing units) caps negative balances
+  for `pay_per_token` and for `credits` with `allow_negative_balance: true`.
+  When the available balance minus the estimate would drop below
+  `-max_unpaid_balance`, the request fails with `402 credit_limit_exceeded`.
+  A zero or omitted value means no limit.
+- Subscription-covered requests (`used < limit` in the current period) skip the
+  credit check and reservation; `overage: fallback` requests past the allowance
+  follow the account method and its limits.
+
+### Credit lots and expiry
+
+Every top-up creates a **credit lot** (`credit_lots` table) recording the
+purchased amount, the remaining amount and an optional expiry
+(`created_at + billing.credit_lots.expiry`). Admin top-ups may override the
+expiry per operation with `expires_in` (duration) or `expires_at` (RFC3339).
+Lots are visible through the API and `openetokenizer accounts lots <id>`.
+
+When a lot expires with credits remaining, maintenance writes a negative
+`expiration` ledger entry for the remaining amount (balance stays the sum of
+the ledger) and zeroes the lot. Balances always remain the sum of
+`billing_ledger`, so expiry only affects credits that were not spent in time.
+
+### Billing alerts and background worker
+
+With `billing.alerts.enabled: true` the maintenance pass evaluates alerts and
+stores them in `billing_alerts` (also logged):
+
+- `low_balance` — account balance is at or below `billing.alerts.low_balance`
+  (including zero/negative). One alert per account; it is cleared when the
+  balance rises above the threshold.
+- `subscription_usage` — an active subscription used at least
+  `billing.alerts.subscription_usage_percent` percent of its period allowance.
+  One alert per account and subscription period.
+
+The maintenance pass (`RunMaintenance`) also renews/expires due subscriptions
+and expires credit lots. It runs automatically in `openetokenizer serve` when
+`billing.worker.enabled: true` (immediately at startup, then every
+`billing.worker.interval`), can be triggered manually with
+`openetokenizer billing maintenance` or `POST /v1/tokenizer/billing/maintenance`,
+and is idempotent, so running it often is safe.
 
 ## Plans and subscriptions (database)
 
@@ -364,7 +436,8 @@ openetokenizer subscriptions show <account-id>
 - An account can have only one active subscription
   (`409 subscription_exists`).
 - Plan fields `price_cents` and `currency` are informational placeholders for
-  upcoming payment plugins (M6); no charges are made for them.
+  upcoming payment plugins (M6); they are copied into subscription/top-up
+  orders (`orders` CLI/API) but no charges are made for them.
 - Renewal is lazy: whenever billing or account endpoints touch an active
   subscription, the period advances automatically (`auto_renew: true`) until it
   covers the current time; with `auto_renew: false` the subscription becomes

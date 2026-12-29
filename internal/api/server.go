@@ -42,6 +42,13 @@ type Server struct {
 	healthCache map[string]healthEntry
 }
 
+// StartBillingWorker runs the configured background billing maintenance
+// (subscription renewal/expiry, credit lot expiry and alerts). The returned
+// stop function is safe to call multiple times.
+func (s *Server) StartBillingWorker(ctx context.Context) func() {
+	return s.billing.StartWorker(ctx)
+}
+
 type healthEntry struct {
 	status string
 	at     time.Time
@@ -108,6 +115,24 @@ func New(cfg *config.Config, cat *catalog.Catalog, providers map[string]provider
 	s.mux.HandleFunc("GET /v1/tokenizer/subscriptions/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetSubscription))
 	s.mux.HandleFunc("PATCH /v1/tokenizer/subscriptions/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdateSubscription))
 	s.mux.HandleFunc("DELETE /v1/tokenizer/subscriptions/{id}", s.requireScope(auth.ScopeAdmin, s.handleCancelSubscription))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/usage", s.requireSession(s.handleAccountUsage))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/invoices", s.requireSession(s.handleAccountInvoices))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/invoices/{id}", s.requireSession(s.handleAccountInvoice))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/orders", s.requireSession(s.handleAccountOrders))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/alerts", s.requireSession(s.handleAccountAlerts))
+	s.mux.HandleFunc("GET /v1/tokenizer/account/credit-lots", s.requireSession(s.handleAccountCreditLots))
+	s.mux.HandleFunc("GET /v1/tokenizer/usage", s.requireScope(auth.ScopeAdmin, s.handleAdminUsage))
+	s.mux.HandleFunc("GET /v1/tokenizer/accounts/{id}/usage", s.requireScope(auth.ScopeAdmin, s.handleAdminAccountUsage))
+	s.mux.HandleFunc("GET /v1/tokenizer/accounts/{id}/credit-lots", s.requireScope(auth.ScopeAdmin, s.handleAdminCreditLots))
+	s.mux.HandleFunc("POST /v1/tokenizer/invoices", s.requireScope(auth.ScopeAdmin, s.handleCreateInvoice))
+	s.mux.HandleFunc("GET /v1/tokenizer/invoices", s.requireScope(auth.ScopeAdmin, s.handleListInvoices))
+	s.mux.HandleFunc("GET /v1/tokenizer/invoices/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetInvoice))
+	s.mux.HandleFunc("POST /v1/tokenizer/orders", s.requireScope(auth.ScopeAdmin, s.handleCreateOrder))
+	s.mux.HandleFunc("GET /v1/tokenizer/orders", s.requireScope(auth.ScopeAdmin, s.handleListOrders))
+	s.mux.HandleFunc("GET /v1/tokenizer/orders/{id}", s.requireScope(auth.ScopeAdmin, s.handleGetOrder))
+	s.mux.HandleFunc("PATCH /v1/tokenizer/orders/{id}", s.requireScope(auth.ScopeAdmin, s.handleUpdateOrder))
+	s.mux.HandleFunc("GET /v1/tokenizer/alerts", s.requireScope(auth.ScopeAdmin, s.handleAdminAlerts))
+	s.mux.HandleFunc("POST /v1/tokenizer/billing/maintenance", s.requireScope(auth.ScopeAdmin, s.handleRunMaintenance))
 	s.mux.HandleFunc("POST /v1/chat/completions", s.requireScope(auth.ScopeChat, s.handleChatCompletions))
 	s.mux.HandleFunc("/", s.handleNotFound)
 	return s

@@ -739,6 +739,78 @@ storage: { dsn: postgres://localhost/db }
 	}
 }
 
+func TestLoadBillingFollowupConfig(t *testing.T) {
+	cfg, err := Load(writeTempConfig(t, `
+storage: { driver: sqlite, path: test.db }
+billing:
+  credit_lots: { expiry: 720h }
+  limits: { max_unpaid_balance: 2.5 }
+  alerts:
+    enabled: true
+    low_balance: 1
+    subscription_usage_percent: 75
+  worker:
+    enabled: true
+    interval: 30s
+`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Billing.CreditLots.Expiry.Duration != 720*time.Hour {
+		t.Errorf("credit lot expiry = %v", cfg.Billing.CreditLots.Expiry.Duration)
+	}
+	if got := cfg.Billing.Limits.MaxUnpaidMicros(); got != 2_500_000 {
+		t.Errorf("max unpaid micros = %d, want 2500000", got)
+	}
+	if !cfg.Billing.Alerts.Enabled || cfg.Billing.Alerts.LowBalance == nil || *cfg.Billing.Alerts.LowBalance != 1_000_000 ||
+		cfg.Billing.Alerts.SubscriptionUsagePercent != 75 {
+		t.Errorf("alerts = %+v", cfg.Billing.Alerts)
+	}
+	if !cfg.Billing.Worker.Enabled || cfg.Billing.Worker.Interval.Duration != 30*time.Second {
+		t.Errorf("worker = %+v", cfg.Billing.Worker)
+	}
+
+	// Defaults: alerts percent 80 when alerts are enabled without a percentage,
+	// and a 1-minute worker interval.
+	cfg, err = Load(writeTempConfig(t, `
+storage: { driver: sqlite, path: test.db }
+billing:
+  alerts: { enabled: true }
+  worker: { enabled: true }
+`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Billing.Alerts.SubscriptionUsagePercent != DefaultAlertUsagePercent {
+		t.Errorf("alerts percent default = %d", cfg.Billing.Alerts.SubscriptionUsagePercent)
+	}
+	if cfg.Billing.Worker.Interval.Duration != DefaultBillingWorkerEvery {
+		t.Errorf("worker interval default = %v", cfg.Billing.Worker.Interval.Duration)
+	}
+	if cfg.Billing.CreditLots.Expiry.Duration != 0 || cfg.Billing.Limits.MaxUnpaidBalance != nil {
+		t.Errorf("credit lots / limits should default to zero: %+v %+v", cfg.Billing.CreditLots, cfg.Billing.Limits)
+	}
+
+	invalid := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{"negative lot expiry", "billing:\n  credit_lots: { expiry: -1h }\n", "billing.credit_lots.expiry: must not be negative"},
+		{"negative unpaid limit", "billing:\n  limits: { max_unpaid_balance: -1 }\n", "must not be negative"},
+		{"usage percent too high", "billing:\n  alerts:\n    subscription_usage_percent: 101\n", "billing.alerts.subscription_usage_percent: must be between 0 and 100"},
+		{"negative worker interval", "billing:\n  worker: { interval: -5s }\n", "billing.worker.interval: must not be negative"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTempConfig(t, "storage: { driver: sqlite, path: test.db }\n"+tc.extra))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoadInvalidBilling(t *testing.T) {
 	cases := []struct {
 		name    string

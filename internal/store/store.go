@@ -140,6 +140,63 @@ CREATE TABLE IF NOT EXISTS billing_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_billing_ledger_account ON billing_ledger(account_id, id);
 CREATE INDEX IF NOT EXISTS idx_billing_ledger_usage ON billing_ledger(usage_event_id);
+CREATE TABLE IF NOT EXISTS credit_lots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  amount_micros INTEGER NOT NULL,
+  remaining_micros INTEGER NOT NULL,
+  expires_at TEXT,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_lots_account ON credit_lots(account_id);
+CREATE TABLE IF NOT EXISTS credit_reservations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  amount_micros INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_reservations_account ON credit_reservations(account_id, expires_at);
+CREATE TABLE IF NOT EXISTS billing_orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL,
+  plan_id INTEGER,
+  amount_cents INTEGER NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  provider TEXT NOT NULL DEFAULT '',
+  provider_ref TEXT NOT NULL DEFAULT '',
+  metadata TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_billing_orders_account ON billing_orders(account_id);
+CREATE TABLE IF NOT EXISTS billing_invoices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  number TEXT NOT NULL UNIQUE,
+  period_start TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  currency TEXT NOT NULL DEFAULT '',
+  total_micros INTEGER NOT NULL DEFAULT 0,
+  lines TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'issued',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_billing_invoices_account ON billing_invoices(account_id);
+CREATE TABLE IF NOT EXISTS billing_alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL,
+  message TEXT NOT NULL,
+  period_key TEXT NOT NULL DEFAULT '',
+  ts TEXT NOT NULL,
+  UNIQUE(account_id, kind, period_key)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_alerts_account ON billing_alerts(account_id);
 `
 
 const postgresSchema = `
@@ -264,6 +321,63 @@ CREATE TABLE IF NOT EXISTS billing_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_billing_ledger_account ON billing_ledger(account_id, id);
 CREATE INDEX IF NOT EXISTS idx_billing_ledger_usage ON billing_ledger(usage_event_id);
+CREATE TABLE IF NOT EXISTS credit_lots (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id BIGINT NOT NULL REFERENCES accounts(id),
+  amount_micros BIGINT NOT NULL,
+  remaining_micros BIGINT NOT NULL,
+  expires_at TEXT,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_lots_account ON credit_lots(account_id);
+CREATE TABLE IF NOT EXISTS credit_reservations (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id BIGINT NOT NULL REFERENCES accounts(id),
+  amount_micros BIGINT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_reservations_account ON credit_reservations(account_id, expires_at);
+CREATE TABLE IF NOT EXISTS billing_orders (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id BIGINT NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL,
+  plan_id BIGINT,
+  amount_cents BIGINT NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  provider TEXT NOT NULL DEFAULT '',
+  provider_ref TEXT NOT NULL DEFAULT '',
+  metadata TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_billing_orders_account ON billing_orders(account_id);
+CREATE TABLE IF NOT EXISTS billing_invoices (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id BIGINT NOT NULL REFERENCES accounts(id),
+  number TEXT NOT NULL UNIQUE,
+  period_start TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  currency TEXT NOT NULL DEFAULT '',
+  total_micros BIGINT NOT NULL DEFAULT 0,
+  lines TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'issued',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_billing_invoices_account ON billing_invoices(account_id);
+CREATE TABLE IF NOT EXISTS billing_alerts (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id BIGINT NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL,
+  message TEXT NOT NULL,
+  period_key TEXT NOT NULL DEFAULT '',
+  ts TEXT NOT NULL,
+  UNIQUE(account_id, kind, period_key)
+);
+CREATE INDEX IF NOT EXISTS idx_billing_alerts_account ON billing_alerts(account_id);
 `
 
 type dialect struct {

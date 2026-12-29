@@ -13,7 +13,7 @@ prompts and MCP tool servers.
 | M3 — System prompts | Global and per-model system prompts | **Done** |
 | M4 — MCP tool servers | Global and per-model MCP servers, tool-calling loop | **Done** |
 | M5a — Accounts, credits & billing core | Accounts, groups, billing methods, credits ledger, plans and subscriptions in PostgreSQL | **Done** |
-| M5b — Billing follow-ups | Invoices, usage history exports, quota reservations, background renewal | Planned |
+| M5b — Billing follow-ups | Invoices, usage history exports, quota reservations, background renewal | **Done** |
 | M6 — Payments | Stripe + P24 plugins (top-ups and subscriptions), then PayU, PayPal and others | Planned |
 | M7 — Web panel | Browser UI for operators | Planned |
 | M8 — Central hub | Optional hosted catalog and partner billing (hybrid mode) | Planned |
@@ -327,14 +327,64 @@ group or by default, and names the billing unit however they want ("Credits",
 - Tests cover SQLite (unit/integration) and an optional PostgreSQL integration
   test (`OT_TEST_POSTGRES_DSN`).
 
-## M5b — Billing follow-ups
+## M5b — Billing follow-ups (done)
 
-- Invoices and per-account billing history exports; richer usage reports.
-- Quota reservations (pre-request cost estimation) and stricter postpaid
-  limits; credit purchase lots with expiry.
-- Optional background renewal/expiry worker and usage threshold alerts.
-- Order/payment-intent models prepared for M6 payment plugins (top-ups and
-  plan checkouts).
+- **Invoices**: `billing_invoices` table; `Engine.BuildInvoice` creates an
+  invoice per account and period from recorded usage (one line per model) plus
+  an informational top-up line. Managed via CLI (`invoices create|list|show`),
+  admin API (`POST/GET /v1/tokenizer/invoices`, `GET .../{id}`) and account API
+  (`GET /v1/tokenizer/account/invoices[/{id}]`), with `?format=csv` exports.
+  Duplicate period invoices are rejected (`409 invoice_exists`).
+- **Richer usage reports and exports**: `Store.UsageReport` aggregates usage by
+  model or day with account and time filters (`since`/`until`), exposed at
+  `GET /v1/tokenizer/account/usage`, `GET /v1/tokenizer/accounts/{id}/usage`,
+  `GET /v1/tokenizer/usage` and CLI `usage report [--by model|day] [--format
+  table|csv]`. Ledger exports: `?format=csv` on account/admin ledger endpoints
+  and CLI `invoices list|show --format csv`.
+- **Quota reservations and stricter pre-checks**: `credit_reservations` table;
+  `Engine.PrecheckAndReserve` prices a request estimate (prompt tokens from
+  messages/tools, output tokens from `max_tokens`/model defaults at the higher
+  of completion/thinking price), requires the available balance (ledger minus
+  active reservations) to cover it for non-overdraft credits accounts, and
+  reserves the estimate while the request is in flight (released on completion,
+  auto-expires after request timeout + 30s). `billing.limits.max_unpaid_balance`
+  caps negative balances for postpaid usage with `402 credit_limit_exceeded`.
+- **Credit lots with expiry**: every top-up (CLI, admin API) records a lot in
+  `credit_lots`; `billing.credit_lots.expiry` sets the default lifetime and
+  admin top-ups may override per operation with `expires_in`/`expires_at`.
+  Expired lots are written off with a negative `expiration` ledger entry.
+  Lots are visible via `accounts lots`, account/admin `credit-lots` endpoints.
+- **Background renewal/expiry worker and alerts**: `Engine.RunMaintenance`
+  renews/expires due subscriptions, expires credit lots and evaluates
+  `billing_alerts` (`low_balance` with auto-clear after top-up,
+  `subscription_usage` per period at `subscription_usage_percent`, default 80).
+  Started by `serve` when `billing.worker.enabled: true` (interval
+  `billing.worker.interval`, default 60s), runnable on demand via
+  `billing maintenance` CLI and `POST /v1/tokenizer/billing/maintenance`;
+  alerts readable via CLI `alerts list` and account/admin `/alerts` endpoints.
+- **Orders / payment intents for M6**: `billing_orders` table with kinds
+  `topup` and `subscription`, lifecycle `pending → paid|failed|canceled|expired`,
+  provider reference and JSON metadata; managed via CLI `orders
+  create|list|show|update`, admin `/v1/tokenizer/orders` endpoints and account
+  `GET /v1/tokenizer/account/orders`. Creating an order does not move money yet;
+  M6 plugins will drive the transitions.
+
+**Acceptance criteria (met)**
+
+- Pre-check rejects requests whose estimated cost exceeds the available balance
+  (even with a positive balance) with `402 insufficient_credits`; parallel
+  requests cannot overspend because estimates are reserved and released.
+- `max_unpaid_balance` blocks postpaid requests with `402 credit_limit_exceeded`
+  and allows requests within the limit.
+- Credit lots expire via maintenance with an `expiration` ledger entry and the
+  balance stays equal to the ledger sum.
+- Invoices generate from usage and top-ups, reject duplicates, and export as
+  CSV; usage reports work by model and day with time filters and CSV export.
+- Maintenance renews/expires subscriptions, expires lots, creates/dedupes/clears
+  alerts and is idempotent; the worker runs it in `serve`.
+- Order lifecycle transitions work via CLI/API and reject invalid transitions.
+- Tests cover SQLite (store/billing/API) and the optional PostgreSQL
+  integration test (`OT_TEST_POSTGRES_DSN`).
 
 ## M6 — Payments
 

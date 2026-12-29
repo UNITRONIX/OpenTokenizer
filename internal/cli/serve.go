@@ -35,6 +35,8 @@ func newServeCmd() *cobra.Command {
 			defer a.Close()
 
 			srv := api.New(cfg, a.Catalog, a.Providers, a.MCP, a.Store, logger)
+			stopWorker := srv.StartBillingWorker(context.Background())
+			defer stopWorker()
 			httpSrv := &http.Server{
 				Addr:              cfg.Server.Listen,
 				Handler:           srv.Handler(),

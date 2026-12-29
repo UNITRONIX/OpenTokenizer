@@ -26,6 +26,9 @@ var (
 	ErrInsufficientCredits = errors.New("insufficient credits")
 	// ErrQuotaExceeded means the active subscription's period allowance is used up.
 	ErrQuotaExceeded = errors.New("subscription quota exceeded")
+	// ErrCreditLimitExceeded means postpaid usage would exceed the configured
+	// billing.limits.max_unpaid_balance.
+	ErrCreditLimitExceeded = errors.New("unpaid balance limit exceeded")
 )
 
 var methodOrder = []string{MethodFree, MethodCredits, MethodPayPerToken}
@@ -355,58 +358,181 @@ func planUsage(plan *store.Plan, tokens, costMicros int64) (used, limit int64) {
 	return tokens, plan.TokenQuota
 }
 
-// Precheck validates a request before the provider is called. It returns
-// ErrQuotaExceeded when an active subscription's allowance is exhausted with
-// overage=block, or ErrInsufficientCredits when the account's credits method
-// requires a positive balance and the balance is exhausted.
+// Estimate is the pre-request cost estimate derived from the request inputs.
+// CompletionTokens covers both visible and thinking output.
+type Estimate struct {
+	PromptTokens     int
+	CompletionTokens int
+}
+
+// EstimateCost prices a request estimate with the given tariff. Completion
+// tokens cover all output, so the more expensive of the completion and
+// thinking prices is used as a worst-case output price.
+func EstimateCost(t Tariff, est Estimate) int64 {
+	prompt := est.PromptTokens
+	if prompt < 0 {
+		prompt = 0
+	}
+	completion := est.CompletionTokens
+	if completion < 0 {
+		completion = 0
+	}
+	outPrice := t.Completion
+	if t.Thinking > outPrice {
+		outPrice = t.Thinking
+	}
+	return componentCost(int64(prompt), int64(t.Prompt)) + componentCost(int64(completion), int64(outPrice))
+}
+
+// Reservation is an in-flight credit reservation that must be released once
+// the request has been recorded.
+type Reservation struct {
+	id     int64
+	engine *Engine
+}
+
+// Release frees the reservation. Safe to call on a nil reservation and more
+// than once.
+func (r *Reservation) Release() {
+	if r == nil || r.id <= 0 || r.engine == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.engine.store.ReleaseReservation(ctx, r.id); err != nil {
+		r.engine.logger.Warn("release credit reservation failed", "reservation_id", r.id, "err", err)
+	}
+	r.id = 0
+}
+
+func (e *Engine) reservationTTL() time.Duration {
+	ttl := config.DefaultReservationTTL
+	if e.cfg != nil && e.cfg.Server.RequestTimeout.Duration > 0 {
+		ttl = e.cfg.Server.RequestTimeout.Duration + 30*time.Second
+	}
+	if ttl < time.Minute {
+		ttl = time.Minute
+	}
+	return ttl
+}
+
+// Precheck validates a request before the provider is called, without a cost
+// estimate or reservation.
 func (e *Engine) Precheck(ctx context.Context, key *store.APIKey, model config.ModelConfig) error {
+	_, err := e.check(ctx, key, model, Estimate{})
+	return err
+}
+
+// PrecheckAndReserve validates a request using the supplied cost estimate and,
+// when billing can produce a charge, reserves the estimated amount so
+// concurrent requests cannot overspend the balance. The returned reservation
+// must be released by the caller (nil is valid for free usage).
+func (e *Engine) PrecheckAndReserve(ctx context.Context, key *store.APIKey, model config.ModelConfig, est Estimate) (*Reservation, error) {
+	reserve, err := e.check(ctx, key, model, est)
+	if err != nil {
+		return nil, err
+	}
+	if reserve <= 0 || !Billable(key) {
+		return nil, nil
+	}
+	id, err := e.store.ReserveCredits(ctx, key.AccountID, reserve, time.Now().UTC(), e.reservationTTL())
+	if err != nil {
+		return nil, err
+	}
+	if id == 0 {
+		return nil, nil
+	}
+	return &Reservation{id: id, engine: e}, nil
+}
+
+// check returns the amount (in micros) to reserve for this request.
+func (e *Engine) check(ctx context.Context, key *store.APIKey, model config.ModelConfig, est Estimate) (int64, error) {
 	if e == nil || e.store == nil || !Billable(key) {
-		return nil
+		return 0, nil
 	}
 	acct, group, err := e.loadAccountGroup(ctx, key.AccountID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	now := time.Now().UTC()
 	sub, plan, err := e.activePlan(ctx, acct.ID, now)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if sub != nil && plan != nil {
 		tokens, cost, err := e.store.PeriodUsage(ctx, acct.ID, sub.CurrentPeriodStart, sub.CurrentPeriodEnd)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		used, limit := planUsage(plan, tokens, cost)
 		if used < limit {
-			return nil
+			return 0, nil
 		}
 		if plan.Overage != "fallback" {
-			return ErrQuotaExceeded
+			return 0, ErrQuotaExceeded
 		}
 	}
 
 	settings, err := e.Effective(acct, group)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if settings.Method == MethodCredits && !settings.AllowNegativeBalance {
-		tariff, err := e.ResolveTariff(model, acct, group)
+	tariff, err := e.ResolveTariff(model, acct, group)
+	if err != nil {
+		return 0, err
+	}
+	estimated := EstimateCost(tariff, est)
+	maxUnpaid := e.maxUnpaidMicros()
+
+	switch settings.Method {
+	case MethodCredits:
+		balance, reserved, err := e.store.AvailableCredit(ctx, acct.ID, now)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if !tariff.IsZero() {
-			bal, err := e.store.CreditBalance(ctx, acct.ID)
+		available := balance - reserved
+		if !settings.AllowNegativeBalance {
+			required := estimated
+			if required <= 0 {
+				// Without an estimate keep the legacy rule: a positive balance
+				// is required when prices exist.
+				if !tariff.IsZero() {
+					required = 1
+				}
+			}
+			if available < required {
+				return 0, ErrInsufficientCredits
+			}
+		} else if maxUnpaid > 0 && available-estimated < -maxUnpaid {
+			return 0, ErrCreditLimitExceeded
+		}
+		if estimated > 0 {
+			return estimated, nil
+		}
+		return 0, nil
+	case MethodPayPerToken:
+		if maxUnpaid > 0 {
+			balance, reserved, err := e.store.AvailableCredit(ctx, acct.ID, now)
 			if err != nil {
-				return err
+				return 0, err
 			}
-			if bal <= 0 {
-				return ErrInsufficientCredits
+			if balance-reserved-estimated < -maxUnpaid {
+				return 0, ErrCreditLimitExceeded
 			}
+		}
+		if estimated > 0 {
+			return estimated, nil
 		}
 	}
-	return nil
+	return 0, nil
+}
+
+func (e *Engine) maxUnpaidMicros() int64 {
+	if e == nil || e.cfg == nil {
+		return 0
+	}
+	return e.cfg.Billing.Limits.MaxUnpaidMicros()
 }
 
 // RecordUsage persists a usage event and its billing effect. For billable keys
